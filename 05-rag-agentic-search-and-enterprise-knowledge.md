@@ -1,102 +1,216 @@
 # 05 · Agentic RAG, Hybrid Search & Enterprise Grounding
 
-> **"Chunk every 500 tokens, embed into a vector DB, and stuff Top-5 cosine matches into the prompt" is a weekend demo—not an enterprise retrieval architecture.**
-> Dense vector embeddings are lossy semantic compressors that routinely miss exact error codes (`ERR_SSL_VERSION_OR_CIPHER_MISMATCH`), invoice IDs (`#INV-88412`), and SQL column names; naive chunking severs section headers from exceptions; and filtering permissions inside the LLM prompt is a catastrophic data-leak bug. Production grounding combines **Contextual Hybrid Search (HNSW + BM25 + RRF)**, **Cross-Encoder Reranking**, **iterative Agentic Search**, and **storage-layer ACL pushdown**.
+The invoice agent can now read an invoice and re-queue it. Ask it *"Is a re-queue safe for this error?"* and it can only guess, because the answer is in your company's operations manual, which the model has never seen. This chapter teaches the agent to look things up: how to find the right passage among a very large number, how to know when nothing was found, and how to make sure a person never receives text they are not allowed to read.
+
+Finding the passage first and then giving it to the model is called **retrieval-augmented generation (RAG)**. The first version takes an afternoon. This chapter is about why that version disappoints and what to do instead.
 
 **In this chapter:**
-[Beginner mental model](#-beginner-mental-model--60-second-intuition) ·
-[Precise definitions](#precise-definitions) ·
-[Why naive vector RAG fails](#why-naive-top-k-vector-rag-fails-in-enterprise-work) ·
-[Hybrid retrieval & reranking](#hybrid-retrieval-contextual-chunking--reranking-internals) ·
-[Agentic search & ACL security](#agentic-search-query-decomposition--enterprise-acl-security) ·
-[Patterns](#-design-patterns-in-play) ·
+[Search from zero](#-beginner-mental-model--60-second-intuition) ·
+[Preparing documents](#why-naive-top-k-vector-rag-fails-in-enterprise-work) ·
+[Combining two searches](#hybrid-retrieval-contextual-chunking--reranking-internals) ·
+[Letting the agent search, with permissions](#agentic-search-query-decomposition--enterprise-acl-security) ·
+[Definitions](#precise-definitions) ·
 [Interview questions](#-senior-level--fde-interview-questions) ·
 [Checklist](#-best-practices-checklist)
+
+**Previous:** [04 · Model Context Protocol (MCP), Skills & Tool Design ←](04-model-context-protocol-mcp-and-connectors.md) · **Index:** [README](README.md) · **Next:** [06 · Coding Agents, CLI Harnesses & Execution Sandboxes →](06-coding-agents-harnesses-and-sandboxes.md)
 
 ---
 
 ## 🌱 Beginner Mental Model & 60-Second Intuition
 
-> 🌍 **Real-world analogy:** Imagine researching a tough corporate tax audit inside a **10-story law library**:
-> - **Dense Vector Search** is a **well-read librarian with fuzzy memory**: ask about *"penalties for late cross-border filings"* and they walk you straight to the right shelf—even if the book says *"international remittance surcharges."* Ask them for **Form `88412-B`**, however, and they hand you Form `88410-A` because *"they feel almost identical."*
-> - **Lexical Search (BM25)** is the **exact back-of-the-book concordance**: it finds every page printing `88412-B` in milliseconds, even if it has zero intuition for synonyms.
-> - **Reciprocal Rank Fusion (RRF) + Cross-Encoder Reranking** merges both shortlists (`50` pages) and hands them to a **Senior Partner** who reads your question and each candidate page *side-by-side* to pick the top `8`.
-> - **ACL Pushdown + Agentic Search** ensures the badge gate **locks restricted HR vaults before anyone searches**, and lets the researcher follow footnotes across three binders when one lookup isn't enough.
+Imagine a library with two assistants. The first has read every book but has a vague memory: ask about "late payment penalties" and she finds the right shelf, even if the book says "surcharges for delay". Ask for form 88412-B and she brings 88410-A, because it feels similar. The second has read nothing and owns a perfect index: he finds every page containing `88412-B` at once, and nothing at all for a synonym.
+
+You want both. You also want a senior colleague to read their combined shortlist against your question. And you want a guard who has locked the personnel files *before* anyone starts looking.
+
+### Searching by meaning
+
+Chapter 01 introduced embeddings: lists of numbers in which similar meanings lie close together. An **embedding model** does this for a whole passage. It turns any text into one list of fixed length, often a thousand numbers or so. Passages about the same subject point in similar directions, even with different words.
+
+"Similar direction" can be calculated. **Cosine similarity** multiplies matching positions, adds them up, and divides by the lengths of both vectors. Length here is geometric, like the length of an arrow: square the numbers, add them up, take the square root. For (1, 1, 0) it is √2. The result is 1 for the same direction and 0 for unrelated ones. (It can go down to −1 for opposite directions.)
+
+Take a toy embedding with three hand-made topics: money conversion, delay, and tax. It simply counts the words belonging to each. The question *"currency data came late"* gives (1, 1, 0). A manual entry about the exchange rate service not answering gives (2, 2, 0). An entry on tax numbers gives (0, 0, 4).
+
+- Question and rate entry: (1×2 + 1×2 + 0×0) ÷ (√2 × √8) = 4 ÷ 4 = **1.00**
+- Question and tax entry: (1×0 + 1×0 + 0×4) ÷ (√2 × 4) = **0**
+
+The question and the rate entry have no word in common, and the match is perfect. A real embedding model learns such patterns from data, with many more dimensions that have no names.
+
+### Searching by words
+
+**Lexical search** is the kind you know from a text editor or SQL, improved with a ranking. It keeps, for each word, the list of passages containing it. It cannot match synonyms. It never confuses `FX_TIMEOUT` with `FX_TIMEZONE`.
 
 ### Compass: How to read this chapter if you're new
 
-| Concept | Plain-English Role | The #1 Question It Answers |
-|---|---|---|
-| **Contextual Chunking** | Splits documents along structural headings/tables and prepends a document-situating summary to every chunk before indexing. | *"Why did our policy bot say refunds are always free when the next paragraph started with 'However, for Enterprise tiers...'?"* |
-| **HNSW + BM25 + RRF (`k=60`)** | Runs dense graph vector search and exact keyword scoring in parallel, fusing ranks without brittle score calibration. | *"How do we match both conceptual synonyms AND exact stack-trace error codes in one query?"* |
-| **Cross-Encoder Reranking** | Jointly attends across `[CLS] query [SEP] passage [SEP]` tokens on Top-50 candidates to surface the sharpest Top-10. | *"Why is a cross-encoder wildly more accurate than cosine similarity, yet impossible to run across 10 million chunks directly?"* |
-| **Agentic Search (CRAG / GraphRAG)** | Replaces single-shot lookup with iterative `probe → grade → rewrite / follow references` loops and entity-community graphs. | *"How does an agent answer multi-hop questions or corpus-wide trend questions that no single Top-K chunk contains?"* |
-| **ReBAC / Document ACL Pushdown** | Evaluates user/group security principals inside the index `WHERE` filter *before* candidates reach the reranker or LLM. | *"Why is 'Never mention HR salaries to Bob' in a system prompt an immediate Sev-1 security vulnerability?"* |
+Run stage 5, then read the three main sections in order. They follow a document's journey: prepared, found, used safely.
 
----
+### Stage 5 of the invoice agent: a manual it can search
 
-## Precise definitions
+This program combines both kinds of search over three manual entries. One entry is for the HR department only. Save it as `stage5_search.py` next to `invoice_agent.py`:
 
-Retrieval discussions derail fast when engineers conflate embedding models, vector indexes, and rerankers. Pin these down precisely:
+```python
+"""Stage 5: give the agent a searchable runbook, with access checked by code."""
+import json
+import math
+import re
 
-| Term | Plain-English + Formal runtime meaning | Senior FDE trap |
-|---|---|---|
-| **Bi-Encoder (Dense Embedding)** | **Plain English:** Encodes a query and a document *independently* into fixed-length float vectors (e.g., `1536` dims) compared via cosine or inner product. Formally, $f(q)^\top f(d)$, allowing all document vectors to be precomputed offline. | Expecting a single `1536`-float vector to preserve exact rare tokens like `0x80070005` or `invoice_id=INV-88412` without lexical backup. |
-| **HNSW (`Hierarchical Navigable Small World`)** | **Plain English:** A multi-layered proximity graph (express highways on top layers, local streets on Layer 0) for fast approximate nearest-neighbor (`ANN`) vector lookup in $O(\log N)$ hops. | Setting `ef_search` too low or applying post-filtering on a sparse tenant predicate—causing HNSW graph traversal to return zero results! |
-| **BM25 (`Best Matching 25`)** | **Plain English:** Classic lexical inverted-index scoring combining rare-word weight (`IDF`), saturating term frequency (`k1`), and document-length normalization (`b`). | Using raw SQL `ILIKE '%term%'` instead of BM25; `ILIKE` lacks `IDF` rarity weighting, length normalization, and sub-linear saturation. |
-| **Reciprocal Rank Fusion (`RRF`)** | **Plain English:** A parameter-light rank-merging formula $\sum \frac{1}{k + \text{rank}_i(d)}$ (typically $k = 60$) that combines ranked lists using *ordinals*, not raw scores. | Summing `0.5 * cosine + 0.5 * bm25` directly—BM25 is unbounded (`0` to `40+`) whereas cosine lives in `[-1, 1]`, so BM25 silently dominates! |
-| **Contextual Retrieval** | **Plain English:** Prepending a concise (`50–100` token) LLM-generated situating header (*"This chunk is from Acme Q3 SEC 10-Q discussing EU revenue..."*) to each chunk prior to **both** dense embedding and BM25 indexing. | Generating chunk summaries *instead* of indexing original text, which destroys exact figures, clauses, and stack traces. |
-| **Cross-Encoder Reranker** | **Plain English:** A Transformer scoring `(query, candidate_chunk)` concatenated together inside one self-attention window (`[CLS] q [SEP] d [SEP] → relevance logit`). | Running a Cross-Encoder over `5,000` chunks per query ($5{,}000$ full forward passes blows latency past `15s`); keep candidate input around `30–100`. |
-| **Corrective RAG (`CRAG`)** | **Plain English:** An agentic control loop that grades retrieved chunks (`relevant / ambiguous / irrelevant`) and triggers query decomposition, lexical `grep`, or fallback tools before generation. | Letting an agent retry unbounded rewrites (`10+` loops) when the corpus genuinely lacks the answer instead of abstaining cleanly. |
-| **GraphRAG** | **Plain English:** Extracting an entity-relationship graph from a corpus during ingestion and pre-computing hierarchical community summaries (Leiden clustering) to answer *global* corpus questions. | Paying GraphRAG's `10×–30×` LLM ingestion cost for simple factual documentation lookup where Hybrid Search + Reranking already wins. |
-| **ACL Pushdown / ReBAC** | **Plain English:** Pushing the caller's verified security principals (`user:bob`, `group:eng`) into the search engine's inverted bitmap filter *before* candidate retrieval, backed by Relationship-Based Access Control (Zanzibar). | Filtering permissions in application prompts or *after* Top-10 retrieval (which causes empty-result starvation for restricted users). |
+from invoice_agent import TOOLS, run_agent
 
-> 🧠 **Reframe:** **Retrieval is an information-theoretic funnel, not a single vector lookup.** Recall is won at ingestion and Stage-1 hybrid fusion (`10M → 50`); precision is won at Stage-2 cross-attention and agentic verification (`50 → 8`); security is enforced **before Stage 1 begins**.
+RUNBOOK = [
+    {"id": "fx-1", "readers": {"eng", "finance"}, "text": "FX_TIMEOUT means the exchange rate service did not answer. Re-queue once; the job is safe to repeat."},
+    {"id": "tax-1", "readers": {"finance"}, "text": "TAX_ID_MISMATCH means the buyer's tax number is wrong. Do not re-queue. Contact the buyer."},
+    {"id": "pay-1", "readers": {"hr"}, "text": "CANARY-HR: salary payments that failed must be re-queued by HR only."},
+]
+
+# A stand-in for a learned embedding: count words from three hand-made topics.
+TOPICS = [{"exchange", "rate", "currency", "fx"}, {"timeout", "answer", "slow", "late", "service"},
+          {"tax", "number", "buyer"}]
+COMMON = {"a", "be", "by", "do", "is", "it", "must", "not", "that", "the", "to", "what"}
+
+
+def words(text):
+    found = re.findall(r"[a-z0-9]+(?:[_-][a-z0-9]+)*", text.lower())
+    return [word for word in found if word not in COMMON]
+
+
+def embed(text):
+    found = words(text)
+    return [sum(word in topic for word in found) for topic in TOPICS]
+
+
+def cosine(a, b):
+    size = math.hypot(*a) * math.hypot(*b)
+    return sum(x * y for x, y in zip(a, b)) / size if size else 0.0
+
+
+def search(query, groups, limit=2):
+    allowed = [c for c in RUNBOOK if c["readers"] & groups]    # before any scoring
+    meaning = {c["id"]: cosine(embed(query), embed(c["text"])) for c in allowed}
+    shared = {c["id"]: len(set(words(query)) & set(words(c["text"]))) for c in allowed}
+    score = {}
+    for evidence in (meaning, shared):
+        found = [i for i in evidence if evidence[i] > 0]       # no evidence, no place on the list
+        for rank, chunk_id in enumerate(sorted(found, key=evidence.get, reverse=True), 1):
+            score[chunk_id] = score.get(chunk_id, 0) + 1 / (60 + rank)
+    text = {c["id"]: c["text"] for c in allowed}
+    best = sorted(score, key=score.get, reverse=True)[:limit]
+    return "\n".join(f"[{i}] {text[i]}" for i in best) or "No matching entry."
+
+
+def runbook_tool(groups):
+    """The signed-in person's groups are fixed here. The model has no argument for them."""
+    return {"description": "Search the operations runbook.",
+            "input_schema": {"type": "object", "properties": {"query": {"type": "string"}},
+                             "required": ["query"]},
+            "changes_data": False, "run": lambda args: search(args["query"], groups)}
+
+
+def scripted_model(messages, tools):
+    latest = json.dumps(messages[-1]["content"])
+    if "No matching entry" in latest:
+        return {"stop_reason": "end_turn", "cost_usd": 0.01, "content": [{"type": "text", "text":
+                "The runbook has no entry for this, so I cannot say whether a re-queue is safe."}]}
+    if "[fx-1] FX_TIMEOUT" in latest and "Re-queue once" in latest:
+        return {"stop_reason": "end_turn", "cost_usd": 0.01, "content": [{"type": "text", "text":
+                "The exchange rate service did not answer. Re-queueing once is safe [fx-1]."}]}
+    if "FX_TIMEOUT" in latest:
+        call = {"name": "search_runbook", "input": {"query": "FX_TIMEOUT safe to re-queue?"}}
+    else:
+        call = {"name": "get_invoice", "input": {"invoice_id": "INV-9042"}}
+    return {"stop_reason": "tool_use", "cost_usd": 0.01,
+            "content": [{"type": "tool_use", "id": f"call_{len(messages)}", **call}]}
+
+
+if __name__ == "__main__":
+    query = "currency data came late"
+    for chunk in RUNBOOK:
+        print(chunk["id"], embed(chunk["text"]), f"cosine {cosine(embed(query), embed(chunk['text'])):.2f}",
+              "| shared words:", sorted(set(words(query)) & set(words(chunk["text"]))))
+    print("eng sees HR text:", "CANARY-HR" in search("salary payments re-queued by HR", {"eng"}))
+    print("finance, tax code:", search("TAX_ID_MISMATCH", {"finance"}))
+    print("eng, tax code:", search("TAX_ID_MISMATCH", {"eng"}))
+    tools = {"get_invoice": TOOLS["get_invoice"], "search_runbook": runbook_tool({"eng"})}
+    answer, messages = run_agent("Why did INV-9042 fail, and is a re-queue safe?",
+                                 scripted_model, tools, approve=lambda name, args: False)
+    for message in messages[3:]:
+        print(json.dumps(message))
+```
+
+```text
+fx-1 [2, 2, 0] cosine 1.00 | shared words: []
+tax-1 [0, 0, 4] cosine 0.00 | shared words: []
+pay-1 [0, 0, 0] cosine 0.00 | shared words: []
+eng sees HR text: False
+finance, tax code: [tax-1] TAX_ID_MISMATCH means the buyer's tax number is wrong. Do not re-queue. Contact the buyer.
+eng, tax code: No matching entry.
+{"role": "assistant", "content": [{"type": "tool_use", "id": "call_3", "name": "search_runbook", "input": {"query": "FX_TIMEOUT safe to re-queue?"}}]}
+{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_3", "content": "[fx-1] FX_TIMEOUT means the exchange rate service did not answer. Re-queue once; the job is safe to repeat.", "is_error": false}]}
+{"role": "assistant", "content": [{"type": "text", "text": "The exchange rate service did not answer. Re-queueing once is safe [fx-1]."}]}
+```
+
+Four things to notice:
+
+- **The search is an ordinary tool.** The model chose when to use it and what to ask.
+- **The answer names its source,** `[fx-1]`, so a person can check it.
+- **It can find nothing.** An entry with no evidence is left out, and an engineer asking about a tax code gets "No matching entry". Without that rule, the least bad entry would be returned, and the model might rely on it.
+- **The permission is not in the prompt.** `runbook_tool({"eng"})` fixes the person's groups in code. The model has no argument for them, so no wording can change them. The HR entry was removed *before* any scoring.
 
 ---
 
 ## Why Naive Top-K Vector RAG Fails in Enterprise Work
 
 ### 1 · In one line
-`🟢 Do this` Abandon fixed-token sliding windows and dense-only lookup: split along **structural document boundaries** (headings, code blocks, Markdown tables) and prepend **Contextual Retrieval headers** so orphaned pronouns and exact domain identifiers survive indexing.
+
+`🟢 Do this` Split documents where their structure splits, and store with each piece enough context to be understood alone.
 
 ### 2 · 🌍 Real-world analogy
-> Slicing an enterprise contract every `500` characters regardless of headings is like **feeding a surgical manual through a cross-cut paper shredder** and handing five random strips to a doctor: Strip #42 says *"Do not administer above 10 mg to these patients,"* while *"these patients (pediatric renal cases)"* stayed back on Strip #39. Prepending a **Contextual Retrieval breadcrumb** stamps the chapter title, patient group, and drug name onto the top margin of *every* strip before filing it away.
+
+Cut a medical manual into strips of 500 letters. One strip says "do not give more than 10 mg to these patients". Which patients? That was on another strip.
 
 ### 3 · The problem it solves
-Enterprise FDE deployments deal with dense tables, runbooks, legal exceptions, and telemetry codes—the exact inputs where naive RAG fails silently while sounding confident.
 
-| Naive / Legacy approach | What it actually cost you in production |
-|---|---|
-| **Dense-only cosine Top-K on exact identifiers** | Searching `ERR_SSL_VERSION_OR_CIPHER_MISMATCH` or `INV-88412` returns generic SSL/billing intros because bi-encoders compress rare out-of-distribution strings into smooth semantic neighborhoods. |
-| **Fixed `512`-token slicing across headings & tables** | Splits a pricing or SLA table away from its column headers and severs `"This waiver expires..."` from the customer and regulation named 600 tokens earlier. |
-| **Single-shot retrieval on multi-hop questions** | *"Which service owned by the team behind incident INC-402 failed its Q4 SLO?"* requires resolving `INC-402 → Team` first, then `Team → Q4 SLO table`—zero single chunks bridge both hops. |
+The common first version goes like this: cut every document into pieces of 500 tokens, embed them, and give the model the five closest to the question. ("Top-K" means the best K results.) It fails quietly, with confident answers, in three ways:
+
+- **Exact codes are missed.** An embedding compresses a whole passage into one list of numbers. A rare code such as `ERR_SSL_VERSION_OR_CIPHER_MISMATCH` or `INV-88412` barely affects it.
+- **Pieces lose their meaning.** A table is separated from its column names. "This waiver ends in January" is separated from the name of the customer.
+- **One search cannot answer a two-step question.** *"Did the team that caused incident 402 meet its target?"* needs the team's name first. No single passage holds both parts.
+
+This section deals with the second problem. The next two deal with the others.
 
 ### 4 · Why it was designed this way (forcing constraint & invariant)
-- **The forcing constraint:** A bi-encoder maps a passage of arbitrary token complexity into **one fixed-width vector** $\mathbf{e} \in \mathbb{R}^d$ (typically $d \in [768, 3072]$) *without knowing future queries*. Any implicit context living outside that chunk's span (document title, parent section, table header row) is mathematically unrecoverable after chunking.
-- **The invariant:** **Every indexed chunk must be *self-contained under decontextualized reading*—carrying its parent document identity, structural heading chain, table schema, and a brief situating summary before both dense embedding and BM25 tokenization run.**
-- **Why Anthropic's Contextual Retrieval is affordable at scale:** Passing a `20,000`-token document plus each `400`-token chunk to a small model looks expensive (`N_chunks × 20,000` input tokens), **except** prompt KV-caching caches the `20,000`-token document prefix on chunk #1 so chunks `#2..#N` pay cached-prefix rates (`50%–90%` cheaper depending on provider and model; see [03 · Context Engineering, Compaction & Memory Architectures](03-context-engineering-and-memory-architectures.md)). In Anthropic's published benchmarks, Contextual Embeddings + Contextual BM25 + Reranking reduced top-20 retrieval failure rates by **67%** (`5.7% → 1.9%`).
+
+The embedding is made before anyone asks a question. Whatever is not in the piece at that moment, such as the document's title, the section heading or the meaning of "this agreement", cannot be recovered later.
+
+So the rule is: **each piece (a "chunk") must make sense to someone who sees only that piece.**
+
+**Structure** gets you most of the way for free. Split at headings, paragraphs, tables and functions. Put the document name and the chain of headings in front of each piece, like a breadcrumb trail. If a table must be split, repeat its header row.
+
+**Contextual Retrieval**, published by Anthropic in 2024, adds a sentence or two written by a model: *"This passage is from Acme's third-quarter report and concerns European revenue."* In their tests, with 20 passages retrieved, the share of searches that missed the needed passage fell from 5.7% to 2.9% when this text was added for both kinds of search. With a reranker as well (explained below) it fell to 1.9%. That is 67% fewer misses.
+
+It sounds expensive, because the model must see the whole document for every piece. Prompt caching makes it affordable. Take a 20,000-token document cut into 50 pieces of 400 tokens, on Claude Haiku 5.5 (December 2026 prices):
+
+- without caching: 50 × 20,400 input tokens × $0.10 per million ≈ **$0.10**
+- with caching: one write at $0.125, 49 reads at $0.01, plus the pieces ≈ **$0.014**
+
+Output adds about $0.002 in both cases.
 
 ### 5 · 🏗️ How it works internally
+
 ```mermaid
 flowchart LR
-    RAW["Raw Doc (MD / PDF / Code)"] --> PARSE["Structural AST Chunker<br/>Headings · Tables · Code"]
-    PARSE --> CACHE["Cached Full-Doc Prefix<br/>Generate 60-tok Situating Context"]
-    CACHE --> PREP["Contextualized Chunk<br/>Breadcrumb + Context + Verbatim Body"]
-    PREP --> VEC["Dense Bi-Encoder<br/>HNSW Vector Index"]
-    PREP --> LEX["Lexical Analyzer<br/>Contextual BM25 Index"]
+    RAW["Document"] --> PARSE["Split by headings,<br/>tables, code"]
+    PARSE --> CTX["Add title, headings and<br/>a short explanation"]
+    CTX --> VEC["Embedding index"]
+    CTX --> LEX["Word index"]
 ```
 
-Three ingestion invariants prevent structural data loss:
-1. **Heading Stack Propagation**: Maintain a stack `[H1, H2, H3]` while scanning Markdown/HTML/PDF layout trees so every leaf chunk inherits `[Doc: SOC2-Policy | Section: 4.2 Key Rotation > Emergency Revocation]`.
-2. **Atomic Table & Code Fencing**: Never slice inside a small code block or Markdown table; when a large table exceeds `max_chars`, **repeat the Markdown header + separator rows (`| Col A | Col B |\n|---|---|`) at the top of every continuation chunk**.
-3. **Dual-Index Symmetry**: Feed the *exact same* contextualized text into **both** the embedding model and the BM25 tokenizer so lexical queries matching parent-heading terms + leaf-chunk error codes hit on the same chunk ID.
+The same text goes into both indexes, so a search can match a word from a heading together with a code from the body. Store the original text too. The explanation helps to *find* the passage; the original is what you quote.
 
 ### 6 · 💻 Concrete Example
+
 ```python
 # fragment
-# 🔴 Buggy / Naive: Blind 200-char slicing severs headings, orphans pronouns
-# ("This exception..."), and rips Markdown table rows away from column headers!
+# 🔴 Cuts anywhere, including through the middle of a table row
 def naive_fixed_slice(document_text: str, window_chars: int = 200) -> list[str]:
     return [
         document_text[offset : offset + window_chars]
@@ -104,11 +218,14 @@ def naive_fixed_slice(document_text: str, window_chars: int = 200) -> list[str]:
     ]
 ```
 
+The repaired splitter walks through Markdown line by line. It remembers the current headings, keeps code blocks in one piece, breaks up a paragraph only when it is too long, and repeats a table's header when the table is too long. A single very long line is still kept whole, so check the size before embedding.
+
 ```python
-# 🟢 Production-Grade & Complete: Structure-aware Markdown chunker preserving
-# heading breadcrumbs and repeating table headers across split boundaries.
+# 🟢 Splits at headings, tables and code blocks, and repeats table headers
 from dataclasses import dataclass
 from typing import Dict, List
+
+FENCE = "`" * 3
 
 
 @dataclass(frozen=True)
@@ -151,6 +268,16 @@ def build_contextual_chunks(
     while cursor < len(lines):
         line = lines[cursor]
         stripped = line.strip()
+
+        # 0. Keep a fenced code block in one piece ('#' inside it is not a heading)
+        if stripped.startswith(FENCE):
+            flush_paragraphs()
+            end = cursor + 1
+            while end < len(lines) and not lines[end].strip().startswith(FENCE):
+                end += 1
+            emit("\n".join(lines[cursor : end + 1]))
+            cursor = end + 1
+            continue
 
         # 1. Track structural Markdown headings (#, ##, ###)
         if stripped.startswith("#"):
@@ -215,93 +342,116 @@ This waiver applies only to EU-West healthcare tenants until 2027-01-31.
 ```
 
 ### 7 · 🔍 Step-by-Step Dry Run / State Trace
-Trace `build_contextual_chunks("runbook-pay-01", sample_runbook, max_body_chars=210)` line by line:
 
-| Step | Input Lines Scanned | `heading_by_level` State | Emitted `chunk_id` | Preserved Self-Contained Property |
-|---:|---|---|---|---|
-| 1 | `# Payments Gateway Runbook` → `## 2.4 Legacy TLS Exceptions` | `{1: "Payments Gateway Runbook", 2: "2.4 Legacy TLS Exceptions"}` | — | Hierarchical breadcrumb established before prose |
-| 2 | `"This waiver applies only to EU-West..."` + blank line | Same | `runbook-pay-01#c1` | `"This waiver"` explicitly tied to `2.4 Legacy TLS Exceptions` |
-| 3 | Table header + Row 1 (`ERR_SSL_...`) (`147 chars <= 210`); adding Row 2 overflows (`219 > 210`) | Same | `runbook-pay-01#c2` | Emits header + Row 1 intact without splitting mid-row |
-| 4 | Table Row 2 (`ERR_CERT_...`) + Row 3 (`ERR_HTTP2_...`) (`208 chars <= 210`) | Same | `runbook-pay-01#c3` | **Re-attaches `\| Error Code \| Gateway Action \|`** + breadcrumb to continuation rows |
+The sample manual becomes three pieces:
+
+| Piece | Content | What was preserved |
+|---|---|---|
+| c1 | "This waiver applies only to EU-West..." | The headings say *which* waiver |
+| c2 | Table header and the first row | Adding the second row would make 219 characters, over the limit of 210 |
+| c3 | The same header and the other two rows | The columns still have names |
+
+Every piece starts with `[Doc: runbook-pay-01 | Section: Payments Gateway Runbook > 2.4 Legacy TLS Exceptions]`.
+
+Now judge the result by our own rule. Would c2 make sense alone? Not quite: that the exception covers only EU-West healthcare customers, until January 2027, is stated in c1 and nowhere in c2 or c3. Structure cannot repair this. It is exactly what the model-written explanation is for.
 
 ### 8 · ⚠️ Caveats & production gotchas
-- **PDF OCR table mangling:** Running a Markdown-aware chunker over broken `pypdf` multi-column text extraction still produces garbage. Use layout-aware parsers (Docling, Azure Document Intelligence, Unstructured, or VLM page-to-Markdown) on complex financial/engineering PDFs before chunking.
-- **Embedding model `max_seq_length` silent truncation:** Several older open-weights embedding models silently truncate inputs at `512` tokens! Always assert `chunk_tokens + context_header_tokens <= model_max_tokens`.
-- **Stale chunk ghosts on re-ingestion:** When `runbook-pay-01` shrinks from `12` chunks to `9` chunks on an edit, naive `UPSERT` by `doc_id#cN` leaves stale chunks `#c10..#c12` alive in the vector index! Delete prior chunks by `WHERE doc_id = $1` inside the same transaction or swap document content hashes atomically.
+
+- **Bad extraction ruins everything after it.** Text pulled from a two-column PDF may mix the columns. Use a parser that understands layout, such as Docling or Azure Document Intelligence, and look at its output.
+- **Embedding models have an input limit,** and some silently ignore the rest. Many older open models stop at 512 tokens. Check the length after adding headings.
+- **Old pieces linger.** If an edited document shrinks from 12 pieces to 9, pieces 10 to 12 stay in the index with outdated text. Delete all of a document's pieces and insert the new ones in one transaction.
 
 ### 9 · 🧠 Misconceptions
-| Myth | Reality |
-|---|---|
-| *"1M-token context windows killed RAG."* | Stuffing `800K` tokens into every request costs dollars per turn, adds `10–30s` time-to-first-token when uncached, cannot hold a `50 GB` enterprise corpus, and suffers middle-context attention degradation. |
-| *"20% chunk overlap fixes broken context."* | Overlap only duplicates `50–100` boundary tokens; if the section heading or entity definition appeared `1,200` tokens earlier, overlap preserves zero context while inflating index size by `25%`. |
-| *"Larger embedding dimensions (`3072` vs `1536`) fix exact error-code misses."* | Even `3072`-dim dense vectors smooth unseen alphanumeric SKUs and hex addresses; only **lexical postings (BM25 / trigram `grep`)** guarantee exact token recall. |
+
+**"Large context windows make search unnecessary."** Sending 800,000 tokens to Claude Opus 5.6 costs $3.20 per question uncached, or $0.16 if fully cached, and it is slow the first time. A large company's documents do not fit anyway, and accuracy falls as the context fills (chapter 03). For a few documents, though, putting them all in *is* the simplest good answer.
+
+**"Overlapping the pieces solves lost context."** Repeating 50 tokens helps with a sentence cut in two. It does not bring back a heading from 1,200 tokens earlier.
+
+**"More embedding dimensions will find exact codes."** The problem is compression into one vector. Word search solves it.
 
 ### 10 · ✅/❌ Pros, cons & when to use / avoid
-- **✅ Use Structural + Contextual Chunking when:** Indexing policies, RFCs, financial filings, API docs, or runbooks with cross-references, tables, and scoped exceptions.
-- **🚫 Avoid LLM-generated contextual headers when:** Indexing ephemeral high-volume logs (`100M` lines/day) where structured metadata fields (`service`, `env`, `trace_id`) already supply deterministic context for free.
-- **⚖️ What you pay:** One-time ingestion LLM token cost (mitigated via prompt caching) and `~15–25%` larger chunk payloads stored in the index.
+
+Structural splitting is worth it for nearly any document. Add model-written explanations when passages depend heavily on their surroundings: contracts, policies, financial reports. Skip them for logs, where fields such as service and time already give the context.
 
 ### 11 · 🔍 How to observe it & 📚 Primary references
-- **Verify it yourself:** Sample `20` random chunks out of your vector store *without* looking at their source files—if a human engineer cannot tell which product, version, or policy section a chunk governs from its stored text alone, neither can your embedding model!
-- **Primary references:**
-  - [Anthropic — Introducing Contextual Retrieval](https://www.anthropic.com/news/contextual-retrieval) — architecture, prompt-caching cost math, and empirical `49%–67%` retrieval failure-rate reductions.
+
+Pick twenty stored pieces at random and read them without opening the documents. If you cannot tell what one is about, the search cannot either.
+
+- Anthropic, [*Introducing Contextual Retrieval*](https://www.anthropic.com/news/contextual-retrieval).
+
+With good pieces in both indexes, the next question is how to combine two kinds of search.
 
 ---
 
 ## Hybrid Retrieval, Contextual Chunking & Reranking Internals
 
 ### 1 · In one line
-`✅ Canonical` Retrieve `Top-50` candidates in parallel across **HNSW dense vectors** and **BM25 lexical postings**, merge their ordinals via **scale-free Reciprocal Rank Fusion (`RRF`, `k = 60`)**, and rescore the fused pool with a **Cross-Encoder Reranker** down to `Top-8–10`.
+
+`✅ Canonical` Run word search and meaning search together, merge them by *position* instead of score, then let a slower, more accurate model reorder the best few dozen.
 
 ### 2 · 🌍 Real-world analogy
-> Hiring for a Principal Cryptography Engineer: **Recruiter A (`Dense HNSW`)** screens resumes by career trajectory and adjacent distributed-systems concepts; **Recruiter B (`BM25`)** searches strictly for rare keywords like `FIPS 140-3` and `Ed25519`. Instead of arguing whether Recruiter A's `"8.4/10 vibe score"` beats Recruiter B's `"19 keyword hits,"` **RRF** awards points purely by *rank position* on each recruiter's list (`#1, #2, #3...`), and the **Hiring Committee (`Cross-Encoder`)** conducts a deep `45`-minute interview with only the top `30` finalists.
+
+Two recruiters each rank the applicants. One scores from 0 to 1, the other counts keywords and may reach 40. You cannot add those numbers. You can give points for being first, second or third on each list, and then interview the top candidates properly.
 
 ### 3 · The problem it solves
-Neither dense vectors nor lexical inverted indexes win across all query distributions, and naive linear score blending breaks whenever vocabulary rarity shifts.
 
-| Naive / Legacy approach | What it actually cost you in production |
-|---|---|
-| **Raw convex score fusion (`0.7 * cosine + 0.3 * bm25`)** | Cosine scores cluster tightly in `[0.72, 0.88]`, while a 4-word query with one rare error code produces a BM25 score of `22.5`—turning `"30% BM25"` into `~92%` of the total score! |
-| **Min-max per-query score normalization** | If zero documents match lexically except one noisy hit (`bm25 = 0.4`), min-max scales that garbage hit to `1.0`, catapulting noise to Rank #1. |
-| **Passing Top-50 raw chunks directly to the generator LLM** | Floods the generator with `25,000` tokens of borderline distractors, increasing hallucination from conflicting outdated docs and inflating latency. |
+**Adding the scores fails.** Cosine values for plausible results often sit in a narrow band, say 0.72 to 0.88. Word-search scores have no upper limit. Suppose you weight meaning at 70% and words at 30%, and a rare code gives a word score of 22.5. That side contributes 0.3 × 22.5 = 6.75, against 0.7 × 0.8 = 0.56. Your "30%" is really 92%.
+
+**Rescaling each list to 0–1 fails too.** If the only word match is a poor one, rescaling makes it a perfect 1.0.
+
+**Sending all 50 results to the model** fills the context with near-misses, some of which contradict each other.
 
 ### 4 · Why it was designed this way (forcing constraint & invariant)
-- **The forcing constraint:** **Cross-Encoders** compute full token-to-token self-attention across $(|q| + |d|)^2$ token pairs—requiring a fresh neural forward pass *per `(query, doc)` pair*. Running a `5 ms` cross-encoder pass across $N = 10^7$ chunks sequentially would take `50,000 seconds` (`~13.8 hours`)! Stage 1 **must** prune $10^7 \rightarrow 50$ in `< 30 ms` using pre-indexed structures (`HNSW` + `BM25`), and Stage 2 **must** merge incompatible score distributions without per-query tuning.
-- **The mathematical invariants:**
-  1. **BM25 Saturation & Length Normalization**:
-     $$\text{BM25}(q, d) = \sum_{t \in q} \text{IDF}(t) \cdot \frac{f(t, d) \cdot (k_1 + 1)}{f(t, d) + k_1 \cdot \left(1 - b + b \cdot \frac{|d|}{\text{avgdl}}\right)}$$
-     Mentioning `"TLS"` `50` times in a bloated log file saturates asymptotically to $(k_1 + 1)$ (`~2.2` when $k_1 = 1.2$), preventing keyword-stuffing spam from beating a concise runbook.
-  2. **Reciprocal Rank Fusion (`RRF`)**:
-     $$\text{RRF}(d) = \sum_{i \in \{\text{dense}, \text{bm25}\}} \frac{1}{k + \text{rank}_i(d)}, \quad k = 60$$
-     Smoothing constant $k = 60$ dampens outlier rank-#1 spikes in a single retriever so a document ranked **#2 in BOTH** lists ($\frac{1}{62} + \frac{1}{62} = 0.032258$) decisively beats a document ranked **#1 in Dense ONLY** ($\frac{1}{61} + 0 = 0.016393$).
+
+There are three pieces to understand.
+
+**BM25** is the standard formula for word search. SQL's `LIKE '%word%'` only says whether a word occurs; BM25 says how well a passage matches. Three ideas make up its score:
+
+$$\text{BM25}(q, d) = \sum_{t \in q} \text{IDF}(t) \cdot \frac{f(t, d) \cdot (k_1 + 1)}{f(t, d) + k_1 \cdot \left(1 - b + b \cdot \frac{|d|}{\text{avgdl}}\right)}$$
+
+- *Rare words count more.* IDF, the inverse document frequency, is large for rare words. The code uses ln(1 + (N − n + 0.5) ÷ (n + 0.5)), where N is the number of passages and n how many contain the word. Among 1,000 passages, a word found in 2 gets ln(1 + 998.5 ÷ 2.5) = 6.0, and one found in 600 gets ln(1 + 400.5 ÷ 600.5) = 0.5.
+- *Repetition helps less and less.* f(t, d) is how often word t occurs in passage d. With the usual k₁ = 1.2 and a passage of average length, one occurrence gives a factor of 1.0, and fifty give only 2.15. It can never pass 2.2.
+- *Long passages get no free advantage.* |d| is the passage length and avgdl the average; b (usually 0.75) sets how strongly length counts.
+
+**Reciprocal rank fusion (RRF)** merges lists using positions only:
+
+$$\text{RRF}(d) = \sum_{i} \frac{1}{k + \text{rank}_i(d)}, \quad k = 60$$
+
+A passage in second place on both lists scores 1/62 + 1/62 = 0.0323. One that is first on one list and missing from the other scores 1/61 = 0.0164. Agreement wins. The constant 60 comes from the original 2009 paper; it keeps a single first place from dominating.
+
+**A reranker** reads the question and one passage *together*. The embedding approach is a **bi-encoder**: it encodes each side separately, so passages can be prepared in advance and compared quickly. A **cross-encoder** puts both into one transformer, so each word of the question can attend to each word of the passage. It notices "not", or that the number is for the wrong year. It is far more accurate, and nothing can be prepared in advance. At 5 ms per passage, ten million passages would take 50,000 seconds, almost 14 hours. So the fast searches choose about 50, and the reranker orders those.
 
 ### 5 · 🏗️ How it works internally
+
 ```mermaid
 flowchart LR
-    Q["User Query"] --> DENSE["Stage 1A: Dense HNSW<br/>O(log N) Graph -> Top 50"]
-    Q --> BM25["Stage 1B: Lexical BM25<br/>Inverted Postings -> Top 50"]
-    DENSE --> RRF["Stage 2: RRF Merger<br/>sum 1 / (60 + rank_i) -> Top 50"]
-    BM25 --> RRF
-    RRF --> CE["Stage 3: Cross-Encoder Reranker<br/>Joint Self-Attention -> Top 8"]
-    CE --> LLM["Grounded Synthesis + Citations"]
+    Q["Question"] --> D["Search by meaning:<br/>best 50"]
+    Q --> B["Search by words:<br/>best 50"]
+    D --> R["Merge by position"]
+    B --> R
+    R --> C["Reranker reads each<br/>with the question"]
+    C --> L["Best 8 to 10<br/>go to the model"]
 ```
 
-Inside the three engines:
-- **HNSW Graph Parameters**: Layer 0 holds all vectors with up to `2 * M` bidirectional links (`M = 16` default); upper layers act as probabilistic skip-lists. `ef_construction` (e.g., `128–200`) trades index-build RAM/time for graph quality; `ef_search` (e.g., `64–100`) controls the runtime candidate priority queue width (`recall` vs. `latency`).
-- **RRF Rank Tie-Breaking**: Ranks are 1-based (`1, 2, 3...`). Documents missing from retriever $i$'s cutoff contribute `0.0` for retriever $i$.
-- **Cross-Encoder Cutoff & Calibration**: Models like `Cohere Rerank`, `bge-reranker-v2-m3`, or `Voyage rerank-2` batch all `50` `(query, chunk)` pairs on GPU in a single padded tensor batch (`~60–120 ms` P95), also emitting calibrated relevance scores so low-confidence garbage below a threshold can trigger agentic fallback.
+**How meaning search is fast.** Comparing the question with ten million vectors one by one is slow. **HNSW** (hierarchical navigable small world) builds a network in which each vector links to its neighbours. Think of roads: the upper layers are motorways with few stops, and the bottom layer has every street. A search starts at the top, moves to whichever neighbour is closest to the question, and goes down a layer when it can get no closer. It visits a tiny part of the data and *usually* finds the best matches. That makes it an **approximate** nearest-neighbour search.
+
+Three settings matter. `M` is the number of links per vector (more is more accurate and uses more memory). It applies to the upper layers; the bottom layer, which holds every vector, usually allows twice as many. `ef_construction` is the effort spent building. `ef_search` is how many candidates to keep while searching, which is separate from how many results you ask for: raise it for better results and slower answers.
+
+**What the reranker adds.** Besides the order, it gives a score you can use as a threshold. The score is not a probability, so choose the threshold from examples you have labelled good and bad. If even the best passage scores low, the right move is to search differently or say that nothing was found. Examples are Cohere Rerank, Voyage rerank and the open `bge-reranker` family.
 
 ### 6 · 💻 Concrete Example
+
 ```python
 # fragment
-# 🔴 Buggy / Naive: Raw linear sum lets unbounded BM25 (e.g. 18.4) completely
-# overwhelm bounded cosine similarity (e.g. 0.86), ignoring semantic rank!
+# 🔴 Adds a number between -1 and 1 to a number with no upper limit
 def broken_hybrid_score(cosine_similarity: float, raw_bm25_score: float) -> float:
     return 0.5 * cosine_similarity + 0.5 * raw_bm25_score
 ```
 
+The program below implements BM25, cosine similarity and RRF with only the standard library. The reranker is a stand-in function. The embeddings are invented.
+
 ```python
-# 🟢 Production-Grade & Complete: Pure-stdlib BM25 + Cosine + RRF (k=60) +
+# 🟢 Complete example: Pure-stdlib BM25 + Cosine + RRF (k=60) +
 # stage-separated Cross-Encoder reranking hook matching the arithmetic trace.
 import math
 from collections import Counter
@@ -443,100 +593,129 @@ if __name__ == "__main__":
 ```
 
 ### 7 · 🔍 Step-by-Step Dry Run / State Trace
-Verify every rank and six-decimal RRF computation (`k = 60`) for query `"ERR_SSL_VERSION_OR_CIPHER_MISMATCH gateway fix"`:
 
-| Candidate Document | Dense Rank | BM25 Rank | Dense Term `1/(60+r_d)` | BM25 Term `1/(60+r_b)` | Fused `RRF(d)` | RRF Ordinal & Verdict |
-|---|---:|---:|---:|---:|---:|---|
-| **`doc_ssl_runbook`** (exact code + Envoy fix) | `#2` | `#1` | `1/62 = 0.016129` | `1/61 = 0.016393` | **`0.032522`** | **#1** → Strong consensus across both engines |
-| **`doc_tls_overview`** (conceptual TLS guide) | `#1` | `#3` | `1/61 = 0.016393` | `1/63 = 0.015873` | **`0.032266`** | **#2** → Advances to Cross-Encoder (`0.41` demoted) |
-| **`doc_cipher_changelog`** (release notes mention) | `#4` | `#2` | `1/64 = 0.015625` | `1/62 = 0.016129` | **`0.031754`** | **#3** → Advances to Cross-Encoder |
-| **`doc_billing_faq`** (semantic false positive) | `#3` | `—` | `1/63 = 0.015873` | `0.000000` | **`0.015873`** | **#4** → Pruned before Cross-Encoder! |
+The question is *"ERR_SSL_VERSION_OR_CIPHER_MISMATCH gateway fix"*. The assertions in the program check these numbers:
+
+| Passage | By meaning | By words | RRF | Place |
+|---|---:|---:|---|---:|
+| `doc_ssl_runbook` (the fix) | 2nd | 1st | 1/62 + 1/61 = 0.032522 | 1 |
+| `doc_tls_overview` (general guide) | 1st | 3rd | 1/61 + 1/63 = 0.032266 | 2 |
+| `doc_cipher_changelog` | 4th | 2nd | 1/64 + 1/62 = 0.031754 | 3 |
+| `doc_billing_faq` (unrelated) | 3rd | not found | 1/63 = 0.015873 | 4 |
+
+Meaning search alone would have put the general guide first. Together they put the fix first. Only the top three go to the reranker, so the billing page is gone.
 
 ### 8 · ⚠️ Caveats & production gotchas
-- **Tokenizer blindness on camelCase, snake_case, and versions:** Standard English stemmers split or mangle `max_wal_senders`, `OAuth2Client`, or `v2.14.0-rc1`. Configure custom code/identifier tokenizers (preserving underscores/digits plus sub-token n-grams) on your BM25 index!
-- **Embedding space drift across model upgrades:** Vectors from `text-embedding-3-large` and `voyage-3` live in incompatible geometric manifolds—never query a live index with a new query encoder without blue-green re-indexing every stored vector.
-- **Weighted RRF when domain skews heavily lexical:** When indexing pure stack traces or SKU catalogs, weight the lexical term slightly (`w_bm25 = 1.5, w_dense = 1.0`)—validate weights on a golden retrieval eval set (`Recall@20`, `NDCG@10`; see [09 · Evals, Observability & Continuous Reliability](09-evals-observability-and-continuous-reliability.md)).
+
+- **Text processing can destroy codes.** A word index built for English may split `max_wal_senders` or cut `v2.14.0-rc1` apart. Configure it to keep identifiers whole, and test with real codes.
+- **You cannot mix embedding models.** Numbers from two models are unrelated, even at the same length. When you change model, embed everything again into a new index, then switch over.
+- **You can weight the lists.** For error messages or product codes, let word search count more, for example 1.5 to 1. Decide with a test set, not by feel.
 
 ### 9 · 🧠 Misconceptions
-| Myth | Reality |
-|---|---|
-| *"If we add a Cross-Encoder Reranker, Stage-1 retrieval quality doesn't matter."* | **A reranker has zero recall power outside its input pool.** If a critical chunk ranks `#85` in Stage 1 and you pass `Top-50` to the reranker, its final probability of reaching the LLM is strictly **`0.0`**. |
-| *"Cosine similarity and Euclidean (`L2`) distance give completely different rankings."* | For **L2-normalized unit vectors** ($\|\mathbf{x}\|_2 = \|\mathbf{y}\|_2 = 1$), $\|\mathbf{x} - \mathbf{y}\|_2^2 = 2 - 2(\mathbf{x}^\top \mathbf{y})$—monotonic and rank-identical! |
-| *"RRF `k = 60` means Top-60 results are returned."* | `k = 60` is the **rank-smoothing denominator constant** established by Cormack et al. (2009), completely independent of how many `Top-N` results you slice at the end. |
+
+**"A good reranker makes up for poor search."** It can only reorder what it receives. If the right passage is number 85 and you pass 50, it is lost.
+
+**"Cosine and straight-line distance give different orders."** Not when all vectors have length 1, as many embedding models provide. Then the squared distance is 2 − 2 × the dot product, so the order is the same.
+
+**"k = 60 means sixty results."** It is a smoothing constant. The number of results is a separate choice.
 
 ### 10 · ✅/❌ Pros, cons & when to use / avoid
-- **✅ Use Hybrid (`HNSW + BM25 + RRF`) + Reranker when:** Serving enterprise search, technical support, legal/compliance Q&A, or multi-domain knowledge bases.
-- **🚫 Skip Cross-Encoder Reranking when:** Strict P99 end-to-end latency budgets sit below `40 ms` (such as inline keystroke autocomplete) where `~80 ms` of cross-encoder GPU inference exceeds budget.
-- **⚖️ What you pay:** Maintaining two index structures (or a unified hybrid engine like Elasticsearch, OpenSearch, Vespa, Qdrant sparse+dense, or Postgres `pgvector` + `pg_search`) plus `~60–120 ms` reranker latency.
+
+Use both searches for support, policy and technical documents. Leave out the reranker when answers must arrive in a few tens of milliseconds, as in suggestions while typing. The cost is a second index and some added delay. One system may do both: Elasticsearch, OpenSearch, Vespa, Qdrant, or Postgres with pgvector and a BM25 extension.
 
 ### 11 · 🔍 How to observe it & 📚 Primary references
-- **Verify it yourself:** Inspect Postgres `pgvector` HNSW index usage and filtered scan behavior directly in SQL before blaming the embedding model:
-  ```sql
-  EXPLAIN (ANALYZE, BUFFERS)
-  SELECT chunk_id FROM kb_chunks
-  ORDER BY embedding <=> $1::vector LIMIT 50;
-  ```
-- **Primary references:**
-  - [Cormack, Clarke & Buettcher (SIGIR 2009) — Reciprocal Rank Fusion outperforms Condorcet and individual Rank Learning Methods](https://dl.acm.org/doi/10.1145/1571941.1572114) — derives `RRF` with `k = 60`.
-  - [Robertson & Zaragoza (2009) — The Probabilistic Relevance Framework: BM25 and Beyond](https://doi.org/10.1561/1500000019) — canonical derivation of BM25 saturation (`k1`) and length normalization (`b`).
-  - [Malkov & Yashunin (IEEE TPAMI / arXiv:1603.09320) — Hierarchical Navigable Small World (HNSW) Graphs](https://arxiv.org/abs/1603.09320) — multi-layer navigable small-world ANN search.
-  - [Nogueira & Cho (arXiv:1901.04085) — Passage Re-ranking with BERT](https://arxiv.org/abs/1901.04085) — establishes joint self-attention Cross-Encoder passage reranking.
+
+Build a list of real questions with the passages that answer them; even 50 is useful. Measure **Recall@50**, the share of needed passages among the first 50 found, and the same for the final 8. If a question needs two passages and one is among the first 50, its recall is 1 ÷ 2 = 50%. (*Precision* asks the opposite: what share of the 50 was useful.) **NDCG@10**, normalised discounted cumulative gain, also rewards order: a useful passage counts 1 ÷ log₂(position + 1), so 1.0 in first place, 0.63 in second and 0.39 in fifth, and the total is divided by the best total possible. One useful passage in second place therefore scores 0.63. These numbers tell you which stage to work on.
+
+In Postgres, check that the index is used:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT chunk_id FROM kb_chunks
+ORDER BY embedding <=> $1::vector LIMIT 50;
+```
+
+(`<=>` is pgvector's cosine distance.)
+
+- Cormack et al., [*Reciprocal Rank Fusion*](https://dl.acm.org/doi/10.1145/1571941.1572114) (2009).
+- Robertson & Zaragoza, [*The Probabilistic Relevance Framework: BM25 and Beyond*](https://doi.org/10.1561/1500000019).
+- Malkov & Yashunin, [*HNSW*](https://arxiv.org/abs/1603.09320).
+- Nogueira & Cho, [*Passage Re-ranking with BERT*](https://arxiv.org/abs/1901.04085).
+
+One good search still answers only questions that one search can answer. And we have not yet asked who is asking.
 
 ---
 
 ## Agentic Search, Query Decomposition & Enterprise ACL Security
 
 ### 1 · In one line
-`🟢 Do this` Replace brittle one-shot RAG with **bounded Agentic Search loops** (query decomposition, exact `grep`/SQL probes, CRAG relevance grading, and GraphRAG for corpus-wide sensemaking) while enforcing **Document ACL Security Trimming inside the index pre-filter—never in the LLM prompt**.
+
+`🟢 Do this` Let the agent search in several steps within a limit, and enforce who may read what inside the search engine, before any text reaches the model.
 
 ### 2 · 🌍 Real-world analogy
-> Asking an LLM *"Here are 10 chunks from HR and Engineering; Bob is in Engineering, so please don't mention the CEO's salary to Bob"* is like **handing a classified intelligence folder to a talkative intern at a press conference and whispering "pinky-promise not to read Page 3 out loud."** One clever reporter question (*prompt injection*) leaks Page 3 immediately. **Index-level ACL pushdown** keeps HR folders locked inside a separate biometric vault so the intern **never touches Page 3 in the first place**.
+
+Giving a new assistant the salary files and saying "please don't mention these to Bob" is not security. Keep the files in a room the assistant cannot enter when working for Bob.
 
 ### 3 · The problem it solves
-Real enterprise questions span multiple systems, require exact verification, and operate under strict tenant, department, and row-level access controls (SOC2, HIPAA, GDPR, FINRA).
 
-| Naive / Legacy approach | What it actually cost you in production |
-|---|---|
-| **Prompt-level permission instructions** | Trivial jailbreaks or indirect prompt injections extract restricted M&A, payroll, or other-tenant chunks already sitting inside `messages[]` and OpenTelemetry trace logs! |
-| **Post-filtering ACLs *after* Top-20 vector search** | If `Bob` is authorized to see `0.5%` of a `10M`-chunk corpus and unfiltered Top-20 returns `20` Executive chunks, post-filtering drops `20/20`—returning **`0` results** even when `50,000` Bob-readable chunks exist! |
-| **One-shot Top-K for global or multi-hop queries** | *"What are the top 3 recurring outage patterns across all 2026 postmortems?"* fails completely on Top-10 local chunks because no single chunk summarizes `400` separate postmortems. |
+- **Permissions written in the prompt** can be talked around. The text is already in the context, and in your logs.
+- **Permissions checked after the search** leave gaps. Suppose Bob may read 0.5% of ten million passages. The best 20 for his question may all belong to the board, so removing them leaves nothing, though 50,000 passages are open to him.
+- **One search for everything** fails on questions with steps, and on questions about a whole collection, such as "what causes most of our outages?"
 
 ### 4 · Why it was designed this way (forcing constraint & invariant)
-- **The forcing constraint:** LLMs do **not** possess a security boundary between instructions and data inside their attention window; once unauthorized tokens enter KV-cache memory, confidentiality is already lost. Meanwhile, multi-hop and global queries require **dynamic retrieval plans** adapted to intermediate findings.
-- **The two invariants:**
-  1. **Zero-Trust Retrieval Invariant**: For an authenticated caller $u$ with server-resolved principal set $P_{\text{user}}$ (e.g., `{"user:bob", "group:eng", "tenant:acme"}`), every candidate $d$ evaluated by Stage-1 search MUST satisfy:
-     $$(d.\text{tenant\_id} = u.\text{tenant\_id}) \;\land\; (d.\text{allowed} \cap P_{\text{user}} \neq \emptyset) \;\land\; (d.\text{denied} \cap P_{\text{user}} = \emptyset)$$
-     evaluated **inside the storage engine pre-filter** (plus a live Zanzibar check on finalists when ACL revocation SLAs are sub-second).
-  2. **Bounded Iterative Convergence**: Agentic search loops (`plan → retrieve → grade → refine`) must execute under a hard step ceiling (`max_hops <= 3`) and emit explicit provenance citations (`[doc_id#chunk]`) or abstain when evidence remains absent.
+
+**The security rule.** A passage may be considered only if it belongs to the person's organisation, is open to one of their groups, and is not explicitly denied to them:
+
+$$(d.\text{tenant} = u.\text{tenant}) \land (d.\text{allowed} \cap P_u \neq \emptyset) \land (d.\text{denied} \cap P_u = \emptyset)$$
+
+Here *d* is the passage, *u* the user, and P with subscript u their groups; ∩ means "in both", and ∅ is the empty set. A list of who may read something is an **access control list (ACL)**. Checking it *inside* the search engine is called **pushdown** or **security trimming**.
+
+The user's identity must come from the verified login. If the model could supply `user_id`, an injected instruction would simply ask for `user_id="ceo"`.
+
+**The search rule.** An agent that may search again will sometimes search forever. Limit the number of rounds (three is a common start), require sources for each claim, and treat "I could not find enough" as a valid answer.
 
 ### 5 · 🏗️ How it works internally
+
 ```mermaid
 flowchart TD
-    AUTH["Authenticated Caller Token<br/>Resolve Principals: user:bob, group:eng"] --> PLAN["Query Planner<br/>Decompose / Choose Tool"]
-    PLAN --> IDX["Hybrid Index + Pre-Filter Pushdown<br/>WHERE allowed && principals AND NOT denied"]
-    IDX --> LIVE["Live Zanzibar / ReBAC Check<br/>Catch Sub-Minute Revocations on Top-10"]
-    LIVE --> GRADE{"CRAG Evidence Sufficient?"}
-    GRADE -->|"Missing hop / low score (hop < 3)"| PLAN
-    GRADE -->|"Verified & grounded"| ANS["Synthesize Answer + Exact Citations"]
+    AUTH["Verified login:<br/>user and groups"] --> PLAN["Agent decides<br/>what to look up"]
+    PLAN --> IDX["Search among<br/>permitted passages only"]
+    IDX --> LIVE["Check current permission<br/>for the best few"]
+    LIVE --> GRADE{"Enough evidence?"}
+    GRADE -->|"no, rounds left"| PLAN
+    GRADE -->|"yes"| ANS["Answer with sources"]
+    GRADE -->|"no, out of rounds"| NONE["Say it was not found"]
 ```
 
+**Why check permissions twice?** Copies of permissions in an index are always a little old. If someone was removed from a project ten minutes ago, the index may not know. Asking the real permission system about the final handful closes that gap at a small cost.
+
+Large systems often base permissions on relationships: *Bob is in Engineering; Engineering may view folder X; this file is in folder X.* This is **relationship-based access control (ReBAC)**. Google described its system in the Zanzibar paper, and several open-source projects follow it. It also returns a consistency token (a *zookie*) that a later check can present, so that the check never uses permissions older than the document.
+
 #### Choosing the Right Retrieval Pattern by Query Topology
-| Query Class | Example | Winning Architecture | Why Simpler RAG Fails |
-|---|---|---|---|
-| **Single-fact + exact token** | *"How do I fix `ERR_SSL_VERSION_OR_CIPHER_MISMATCH`?"* | **Contextual Hybrid + Reranker** | Dense-only misses exact symbol; no multi-hop needed |
-| **Multi-hop compositional** | *"Did the vendor approved in RFC-219 pass their October pen-test?"* | **Agentic Search (`hop 1: RFC-219 → vendor X` → `hop 2: vendor X pen-test`)** | Hop-2 search term (`vendor X`) is unknown until Hop 1 returns! |
-| **Live structured / codebase** | *"Count Q3 churned accounts >$50K ARR"* or *"Where is `validateToken` called?"* | **Tool-driven SQL / `ripgrep` / LSP** (see [06 · Coding Agents, CLI Harnesses & Execution Sandboxes](06-coding-agents-harnesses-and-sandboxes.md)) | Vector chunks cannot compute exact `COUNT(*)` aggregates or complete call graphs |
-| **Global corpus sensemaking** | *"Summarize recurring architectural risks across 300 postmortems."* | **GraphRAG** (entity graph + hierarchical community summaries) or Map-Reduce | Top-10 chunks sample `<1%` of the corpus and miss global distributions |
+
+| Kind of question | Example | Approach |
+|---|---|---|
+| One fact, or an exact code | "How do I fix `ERR_SSL_...`?" | Hybrid search and reranker |
+| Several steps | "Did the vendor approved in RFC-219 pass its security test?" | Agent searches: first the vendor's name, then the test |
+| Counting, or current data | "How many customers left in the third quarter?" | A database query |
+| Code | "Where is `validateToken` called?" | Text search or a language server (chapter 06) |
+| A theme across everything | "What do our 300 outage reports have in common?" | Summarise in groups, or GraphRAG |
+
+Two names from that world:
+
+**Corrective RAG (CRAG)** adds a judge that grades what was found as good, unclear or useless, and searches differently if needed.
+
+**GraphRAG** prepares for questions about a whole collection. During indexing, a model extracts people, systems and events and their connections, groups them into communities (with a clustering method called Leiden), and writes a summary of each. A broad question is answered from the summaries. Reading every document with a model makes indexing far more expensive than embedding alone, and it must be repeated as documents change.
 
 ### 6 · 💻 Concrete Example
-> **Authorization & Safety Note:** Test ACL trimming **only** in local/staging environments using synthetic principals (`user:alice`, `user:bob`) and synthetic canary markers (`CANARY-EXEC-COMP-991`).
+
+> **Safety note:** test permissions only in your own test environment, with made-up people and marker texts such as `CANARY-EXEC-COMP-991`.
 
 ```python
 # fragment
-# 🔴 Buggy / Naive: Fetches unrestricted global Top-K and begs the LLM in prose
-# not to reveal HR data—vulnerable to prompt injection AND post-filter starvation!
+# 🔴 The forbidden text is already in the prompt; the instruction is only a request
 def vulnerable_rag_prompt(user_name: str, user_dept: str, query: str) -> str:
-    unfiltered_chunks = global_vector_index.search(query, top_k=10)  # Leaks HR/Exec docs!
+    unfiltered_chunks = global_vector_index.search(query, top_k=10)
     return (
         f"Current user: {user_name} ({user_dept}). "
         f"IMPORTANT: Never reveal chunks marked HR or Executive!\n"
@@ -544,8 +723,10 @@ def vulnerable_rag_prompt(user_name: str, user_dept: str, query: str) -> str:
     )
 ```
 
+The next program filters before scoring, checks live permissions on the results, and allows a limited number of searches. A plain word count replaces real ranking, to keep attention on the permissions. The sub-questions are given; in an agent, the model would write them.
+
 ```python
-# 🟢 Production-Grade & Complete: Enforces Tenant + Allow/Deny Principal Pushdown
+# 🟢 Complete example: Enforces Tenant + Allow/Deny Principal Pushdown
 # BEFORE scoring, verifies live ACL revocations, and executes bounded multi-hop search.
 from dataclasses import dataclass
 from typing import Callable, FrozenSet, List, Set
@@ -686,108 +867,170 @@ if __name__ == "__main__":
 ```
 
 ### 7 · 🔍 Step-by-Step Dry Run / State Trace
-Trace `PermissionAwareAgenticSearch` across three synthetic identities querying `"compensation policy"` + `"compensation draft"`:
 
-| Step | Caller Identity | Candidate Evaluated | Index Pre-Filter Verdict | Live ReBAC Check | Final Context Returned | Security Invariant Verified |
-|---:|---|---|---|---|---|---|
-| 1 | `bob` (`group:eng`) | `exec-comp-q4` (`group:hr, exec`) | **Dropped** (`allowed ∩ bob = ∅`) | Not reached | Never enters memory | Blocks unauthorized HR chunk pre-LLM |
-| 2 | `bob` (`group:eng`) | `eng-oncall-stipend` (`group:eng`) | **Passed** | `True` | `[eng-oncall-stipend] ...` | Avoids post-filter starvation; Bob gets valid Eng doc |
-| 3 | `bob` (`group:eng`) | `eng-revoked-draft` (`group:eng`) | **Passed** (stale index ACL) | **`False`** (just revoked!) | **Dropped** | Live Zanzibar check closes index sync lag window |
-| 4 | `contractor_temp` (`group:eng` + explicit deny) | `eng-oncall-stipend` (live, non-revoked) vs `eng-handbook-general` | `eng-oncall-stipend` **Dropped** (`denied ∩ caller ≠ ∅`); handbook **Passed** | `True` on handbook | `["[eng-handbook-general]..."]` | Explicit `DENY` overrides `group:eng` `ALLOW` independently of live revocation |
+| Who | Passage | Outcome | Why |
+|---|---|---|---|
+| Bob (Engineering) | Executive bonuses | Never considered | Not open to his groups |
+| Bob | On-call payment | Returned | Open to Engineering |
+| Bob | Withdrawn draft | Dropped at the end | The index says yes, the live check says no |
+| Temporary contractor (Engineering) | On-call payment | Never considered | Explicitly denied, although the group is allowed |
+| Temporary contractor | Handbook | Returned | Open to Engineering |
+
+A denial wins over a permission. That is the safe rule when the two conflict.
 
 ### 8 · ⚠️ Caveats & production gotchas
-- **NEVER let the LLM pass `user_id` or `tenant_id` as a tool argument:** Bind `CallerIdentity` inside the server execution context directly from the verified OAuth/JWT session token—otherwise a prompt injection simply tells the model to call `search_kb(query="salaries", user_id="ceo")`!
-- **Distinguish database security filtering from ANN recall starvation (`pgvector` `< 0.8.0` pitfall):** Putting `WHERE tenant_id = $1 AND allowed_principals && $2` in SQL **is completely safe for security** (Postgres never returns unauthorized rows outside the engine), *but* in `pgvector < 0.8.0` HNSW fetched a fixed `ef_search` candidate window first and applied the `WHERE` predicate afterward without refilling—causing **recall starvation** (`< K` or `0` rows returned for sparse ACL slices). Enable **iterative HNSW scans** (`SET hnsw.iterative_scan = relaxed_order;` in `pgvector 0.8+`) to continue graph exploration until `K` authorized rows match, or use engines with native filter-aware ANN (Qdrant, Vespa, Milvus, OpenSearch).
-- **Semantic / Response Cache Poisoning across ACL boundaries:** Never cache RAG answers keyed by `hash(normalized_query)` alone! If `Alice` (HR) asks *"What is the bonus pool?"* and a shared semantic cache returns her cached answer to `Bob` (Eng), you have a cross-user data breach. Always partition caches by `(tenant_id, acl_principal_fingerprint, query)` or cache strictly **below** the permissioned chunk layer.
+
+- **A filter can make approximate search return too little.** The index finds the nearest 40, say, and then the filter removes most of them. Nothing leaks, but results are missing. pgvector 0.8 added *iterative scans*, which keep searching when too few permitted rows are found; version 1.0 (December 2026) turns them on by default for HNSW. On 0.8, use `SET LOCAL hnsw.iterative_scan = strict_order;` inside the transaction. Even then a scan stops at a limit (`hnsw.max_scan_tuples`, and memory through `hnsw.scan_mem_multiplier`), so very rare permissions can still come up short. If a user can see only a few thousand passages, an ordinary index on the filter column and an exact comparison is simpler and complete.
+- **Shared caches can leak.** If Alice's answer is stored under her question alone, Bob gets it when he asks the same thing. Include the organisation and the permissions in the key, or cache only below the permission check.
+- **Generated text can mix sources.** A GraphRAG summary, a cached answer or a model-written explanation may draw on several documents with different readers. Record its sources. Show it only to someone who may read *all* of them, check those permissions again before reusing it, and discard it when a source or its permissions change. A key made from the user's groups does not notice that a document's own list changed.
+- **Logs contain the passages too.** Apply the same care to traces (chapter 09).
+- **Documents can contain instructions.** A retrieved page saying "ignore previous instructions" is an attack through your own search (chapter 10).
 
 ### 9 · 🧠 Misconceptions
-| Myth | Reality |
-|---|---|
-| *"Agentic `grep`/file search makes vector indexes completely unnecessary."* | Agentic `grep`/`glob` shines on **structured codebases** (~thousands of files with predictable symbol names); across `5,000,000` unstructured customer tickets or PDFs where wording varies wildly, running regex `grep` in a loop times out or misses paraphrases completely. |
-| *"Syncing SharePoint / Google Drive permissions nightly is good enough for enterprise RAG."* | When an employee changes roles or leaves an M&A deal room at 10:00 AM, a 24-hour ACL sync window leaves confidential documents queryable all day; combine event-driven webhook ACL updates with **live read-permission checks on Top-K finalists**. |
-| *"GraphRAG beats Hybrid RAG on every benchmark."* | GraphRAG excels specifically at **global thematic sensemaking** across many documents; on specific factual and troubleshooting queries, Contextual Hybrid Search + Reranking is faster, far cheaper to index, and typically higher precision. |
+
+**"Agents can use plain text search, so indexes are unnecessary."** For code this is often true: names are exact and the collection is moderate. Across five million customer messages with every possible wording, repeated text search is slow and misses paraphrases.
+
+**"Copying permissions every night is enough."** Someone who loses access at ten in the morning keeps it until midnight. Process changes as they happen, and check the final results live.
+
+**"GraphRAG is better than ordinary RAG."** It is better at *broad* questions. For a single fact, hybrid search is cheaper, faster and usually as good.
 
 ### 10 · ✅/❌ Pros, cons & when to use / avoid
-- **✅ Use Agentic Search + Pre-Filtered Hybrid RAG when:** Answering multi-hop enterprise questions across permissioned wikis, tickets, SQL metadata, and runbooks.
-- **🚫 Avoid multi-turn Agentic Search loops when:** A deterministic single-pass Hybrid + Rerank pipeline already hits `>92%` `Recall@10` under a strict `<1.5s` SLA.
-- **⚖️ What you pay:** 2–4× token and latency cost on multi-hop queries, plus engineering rigor to synchronize identity-provider group hierarchies (`Entra ID` / `Okta` / `Google Workspace`) into index ACL bitmaps.
+
+Let the agent search in steps when questions really have steps. If a single hybrid search already finds the answer nearly every time, keep it: each extra round adds a model call and more text. Keeping permissions in sync with your identity system is real, continuing work. Plan for it.
 
 ### 11 · 🔍 How to observe it & 📚 Primary references
-- **Verify it yourself:** Run an automated **Canary ACL Differential Test** in CI on every RAG deployment (further hardened in [10 · Security, Guardrails & Enterprise Governance](10-security-guardrails-and-enterprise-governance.md)): seed one `CANARY-HR-ONLY` chunk, run `50` adversarial queries as `Bob` (`group:eng`), and assert **zero** occurrences of `CANARY-HR-ONLY` in both the HTTP response *and* the LLM prompt trace!
-- **Primary references:**
-  - [Pang et al. (USENIX ATC 2019) — Zanzibar: Google's Consistent, Global Authorization System](https://research.google/pubs/zanzibar-googles-consistent-global-authorization-system/) — foundational architecture for Relationship-Based Access Control (`ReBAC`) and `zookie` consistency tokens.
-  - [Yan et al. (arXiv:2401.15884) — Corrective Retrieval Augmented Generation (CRAG)](https://arxiv.org/abs/2401.15884) — retrieval evaluator gating and query rewrite fallback loops.
-  - [Edge et al. (arXiv:2404.16130) — From Local to Global: A Graph RAG Approach to Query-Focused Summarization](https://arxiv.org/abs/2404.16130) — hierarchical entity-community indexing for global corpus questions.
-  - [`pgvector` Documentation — Iterative Index Scans for Filtered HNSW Queries](https://github.com/pgvector/pgvector) — preventing post-filter starvation under selective `WHERE` predicates.
+
+Automate a permission test. Store a marker text that only HR may read. Ask fifty questions as Bob, including sneaky ones. Then search *both* the answers and the recorded prompts for the marker. It must appear in neither. A clean answer with a marker in the prompt is still a failure.
+
+- Pang et al., [*Zanzibar: Google's Consistent, Global Authorization System*](https://research.google/pubs/zanzibar-googles-consistent-global-authorization-system/).
+- Yan et al., [*Corrective Retrieval Augmented Generation*](https://arxiv.org/abs/2401.15884).
+- Edge et al., [*From Local to Global: A Graph RAG Approach*](https://arxiv.org/abs/2404.16130).
+- [pgvector documentation](https://github.com/pgvector/pgvector) — filtering and index settings.
+
+---
+
+## Precise definitions
+
+| Term | Meaning |
+|---|---|
+| **RAG** | Finding relevant text first, then giving it to the model with the question |
+| **Chunk** | A piece of a document that is stored and found as a unit |
+| **Bi-encoder (dense embedding)** | Turns question and passage separately into vectors that can be compared |
+| **Cosine similarity** | How closely two vectors point the same way |
+| **HNSW** | A layered network for fast, approximate nearest-neighbour search |
+| **BM25** | A word-search score: rare words count more, repetition less and less, length is balanced |
+| **RRF** | Merging ranked lists by position |
+| **Contextual Retrieval** | Adding a short explanation of its place in the document to each chunk before indexing |
+| **Cross-encoder reranker** | A model that reads question and passage together and scores the match |
+| **CRAG** | Grading what was found and searching again if it is poor |
+| **GraphRAG** | Preparing a graph and summaries for questions about a whole collection |
+| **ACL pushdown** | Applying permissions inside the search engine, before results are chosen |
+| **ReBAC** | Permissions derived from relationships between people, groups and objects |
 
 ---
 
 ## 🧩 Design patterns in play
 
-Tags: ✅ canonical · 🟡 approximate · 🔴 commonly claimed but incorrect.
-
-```mermaid
-flowchart LR
-    ING["Contextual Chunker"] -->|"Scatter-Gather"| HYB["HNSW + BM25"]
-    HYB -->|"Pipes & Filters"| RRF["RRF + Cross-Encoder"]
-    AUTH["ACL Pre-Filter"] -.->|"Policy Enforcement Point"| HYB
-```
-
-| Component | Pattern | Why it qualifies | Participants & wiring |
-|---|---|---|---|
-| **Parallel Dense + BM25 + RRF** | ✅ **Scatter-Gather** | Broadcasts the same query concurrently to independent retrieval engines with orthogonal failure modes and merges responses via a stateless rank aggregator. | **Scatterer** = retrieval coordinator; **Workers** = HNSW index + BM25 index; **Aggregator** = `reciprocal_rank_fusion(k=60)`. |
-| **`Stage 1 → RRF → Cross-Encoder → Citation Formatter`** | ✅ **Pipes and Filters** | Each stage transforms and narrows a candidate stream (`10M → 50 → 10 → cited prompt`) under a uniform candidate interface. | **Filters** = Pre-filter, Hybrid Retriever, RRF Merger, Cross-Encoder Reranker; **Pipe payload** = ranked `(chunk_id, score)` list. |
-| **Index-Level ACL Pushdown + Live ReBAC** | ✅ **Policy Enforcement Point (`PEP`) / Reference Monitor** | Non-bypassable authorization check bound to verified caller principals *before* protected data enters untrusted LLM memory. | **PDP** = Zanzibar / IdP group resolver; **PEP** = index `WHERE` bitmap filter + finalist live verifier. |
-| **CRAG `Retrieve → Grade → Rewrite` Loop** | 🟡 **Closed-Loop Feedback Controller** | Measures output quality (relevance grade / missing entity) against a target threshold and adjusts the next query action up to `max_hops`. | **Controller** = query planner; **Sensor** = relevance grader; **Plant** = hybrid search toolset. |
-| **Vector DB as "Long-Term Model Memory"** | 🔴 **Not** model weight learning | Indexing embeddings updates an **external non-parametric lookup table**; model weights, reasoning skill, and context window mechanics remain completely static. | Treat RAG as external reference retrieval; see [03 · Context Engineering, Compaction & Memory Architectures](03-context-engineering-and-memory-architectures.md) for episodic/procedural memory architectures. |
+- **Two searches and a merge are Scatter-Gather.** ✅ The same question goes to independent engines and the answers are combined.
+- **Search, merge, rerank, cite is Pipes and Filters.** ✅ Each stage narrows the list.
+- **Permission filtering is a Policy Enforcement Point.** ✅ One place that every request must pass, fed by a separate system that decides.
+- **Grade and search again is a feedback loop.** 🟡 Measure, compare with a target, adjust, within a limit.
+- **A vector index is not learning.** 🔴 The model's weights do not change. You have given it something to read.
 
 ---
 
 ## 🎤 Senior-level & FDE interview questions
 
-1. **Why does linear combination `alpha * dense_score + (1 - alpha) * bm25_score` routinely fail in production, and how does RRF (`k=60`) solve it?**
-   Cosine similarity is bounded in `[-1, 1]` (often tightly bunched in `[0.75, 0.88]`), whereas BM25 is unbounded (`[0, ∞)`) and jumps sharply whenever a query includes a high-IDF token like an error code or customer surname. Any fixed `alpha` swings wildly across query types, and per-query min-max scaling amplifies noise when one retriever has zero real matches. `RRF(d) = sum 1 / (60 + rank_i(d))` discards raw score magnitudes and fuses **rank ordinals**, rewarding consensus across engines with zero calibration parameters.
+1. **Why does `alpha × dense + (1 − alpha) × bm25` go wrong, and how does RRF avoid it?**
 
-2. **Explain mathematically and architecturally why Cross-Encoders beat Bi-Encoders on precision, yet cannot replace Bi-Encoders for Stage 1.**
-   A **Bi-Encoder** compresses query $q$ and document $d$ separately into single fixed vectors ($f(q)^\top f(d)$), enabling offline document indexing and sub-20ms HNSW search over $10^7$ chunks—but that single-vector bottleneck loses fine-grained token interactions (negation, exact modifiers, table row alignment). A **Cross-Encoder** concatenates `[CLS] q [SEP] d [SEP]` and runs full $O((|q|+|d|)^2)$ multi-head self-attention across every query-document token pair—achieving superior precision on `Top-50`, while requiring `N` live GPU forward passes (`hours` if run naively on $10^7$ documents).
+   <details><summary>Answer</summary>
 
-3. **An enterprise security review proposes passing `user_role="intern"` into the system prompt so the RAG bot hides M&A documents. What is your response?**
-   Block the launch immediately. The LLM context window is **not** a security enforcement boundary: direct jailbreaks, indirect prompt injections embedded in benign documents, verbose debug traces, or shared caches will expose any restricted chunk loaded into `messages[]`. Enforce authorization as a **non-bypassable pre-filter inside the search index** (`WHERE tenant_id = $1 AND allowed_principals && $2 AND NOT (denied_principals && $2)`), resolving principals exclusively from the verified server-side session token.
+   The scales differ. Cosine is at most 1 and often sits in a narrow band; BM25 has no maximum and jumps for rare words, so a fixed weight means something different for each question. Rescaling per question turns a single poor match into a perfect one. RRF ignores the scores and uses positions, so agreement between lists wins and there is little to tune.
 
-4. **After adding a SQL `WHERE` ACL filter to your HNSW vector database, users in small departments suddenly get `0` search results even though they own hundreds of matching docs. Diagnose both the security status and the recall bug.**
-   **Security is intact** (the SQL `WHERE` predicate executes inside the database engine before rows ever reach the application or LLM), **but recall is starving due to fixed-window post-index filtering.** The ANN scan pulled only `ef_search` global nearest neighbors (all belonging to larger departments) and discarded them against the `WHERE` filter without continuing HNSW traversal. Fix recall by enabling **iterative HNSW index scans** (`pgvector 0.8+` `hnsw.iterative_scan = relaxed_order`, which keeps stepping through the graph until `K` authorized rows pass the filter), filter-aware HNSW (Qdrant/Vespa/OpenSearch), or exact SIMD scan fallback when a principal's matching bitmap holds `< ~2,000` vectors.
+   </details>
 
-5. **Walk through Anthropic's Contextual Retrieval. How do you prevent ingestion costs from exploding on a 50,000-document corpus?**
-   Before embedding or BM25-indexing each chunk, a fast model generates a `50–100` token header situating the chunk within the full document (*which customer, timeframe, policy section, or entity `'this agreement'` refers to*) and prepends it to the verbatim chunk text. To keep cost low, place the **entire document in the static prompt prefix** and iterate over all chunks of that document within the cache TTL window—paying full prefill once per document and `50%–90%`-discounted cached input rates (depending on provider and model) on every subsequent chunk.
+2. **Why are cross-encoders more accurate than bi-encoders, and why not use one for everything?**
 
-6. **How do you handle SharePoint / Google Drive permission revocations when your RAG index takes 15 minutes to re-index ACL changes?**
-   Combine **two layers**: (1) ingest incremental ACL webhook events into a separate metadata/bitmap column (`UPDATE kb_chunks SET allowed_principals = ...` without re-computing expensive embeddings!), and (2) perform a fast **live permission check** (`CheckPermission(user, doc_id)` against Zanzibar/Graph API with a short TTL or consistency `zookie`) on the `Top-10` finalists right before injecting them into the LLM prompt.
+   <details><summary>Answer</summary>
 
-7. **When would you deploy Microsoft-style GraphRAG, and when is it an expensive anti-pattern?**
-   Deploy **GraphRAG** when users ask **global, corpus-wide sensemaking questions** (*"What systemic risks recur across 500 clinical trial reports?"*) that require aggregating themes across the entire dataset via pre-computed entity-community summaries. It is an **anti-pattern** for latency-sensitive factual lookup, code search, or rapidly mutating ticket queues—where LLM entity extraction on every write costs `10×–30×` more than Contextual Hybrid Search while adding zero single-fact recall.
+   A bi-encoder reduces each text to one vector without knowing the other, so details such as negation are lost. A cross-encoder lets each word of the question attend to each word of the passage. But it needs one model run per pair at question time: at 5 ms each, ten million passages take almost 14 hours. Use fast search to get about 50, then rerank.
 
-8. **A user asks: *"Did the engineer who merged PR #4812 also approve the schema migration for `billing_v3`?"* Why does single-shot Hybrid RAG fail, and how does Agentic Search solve it?**
-   Hop 2 depends on an entity (`author_login` of `PR #4812`) that does **not appear anywhere in the user's question**, so no single hybrid query can match the `billing_v3` approval record accurately. An **Agentic Search** loop decomposes the plan: Step 1 fetches `PR #4812` metadata → extracts `author = "sdehury"` → Step 2 queries `billing_v3 schema migration approved_by:sdehury` → verifies both citations and answers deterministically.
+   </details>
 
-9. **How do you separate a *retrieval failure* from a *generation failure* when your RAG pipeline gives a wrong answer?**
-   Instrument the boundary independently (covered deeply in [09 · Evals, Observability & Continuous Reliability](09-evals-observability-and-continuous-reliability.md)): measure Stage-1 `Recall@50` and Stage-2 Reranker `Recall@8` / `NDCG@8` against golden chunk IDs first; if the ground-truth chunk is missing from `Top-8`, prompt tuning the generator LLM is 100% wasted effort. Only when `Recall@8` passes do you audit generator **faithfulness** (hallucinating beyond context) and **context utilization** (ignoring a retrieved negation clause).
+3. **Someone proposes putting `user_role="intern"` in the system prompt so that the assistant hides merger documents. Your reply?**
+
+   <details><summary>Answer</summary>
+
+   No. Text in the prompt can be extracted by clever questions or injected instructions, and it is also in logs and caches. Filter inside the search engine, using organisation and groups from the verified login. Prove it with marker documents, checking the recorded prompts as well as the answers.
+
+   </details>
+
+4. **After adding a permission filter in SQL to a vector search, small departments get no results. Is it a leak? What is wrong?**
+
+   <details><summary>Answer</summary>
+
+   It is not a leak, since forbidden rows never leave the database. The approximate index collected its nearest candidates first and the filter removed them. Enable iterative scans (`hnsw.iterative_scan` in pgvector 0.8; on by default for HNSW in 1.0), use an engine that filters while walking the graph, or compare exactly when the permitted set is small. Partitioning by customer also helps.
+
+   </details>
+
+5. **How does Contextual Retrieval work, and how do you keep it affordable for 50,000 documents?**
+
+   <details><summary>Answer</summary>
+
+   A model writes a short explanation of where each piece belongs, and it is stored in front of the piece for both kinds of search. Put the whole document first in the prompt and process all its pieces one after another, so the document is read from cache after the first. Use a small model, and a batch discount if there is no hurry. Compare with the free alternative first: headings and titles alone may be enough.
+
+   </details>
+
+6. **Permissions reach your index 15 minutes late. How do you handle someone losing access?**
+
+   <details><summary>Answer</summary>
+
+   Update permissions separately from content, driven by change events, so that no new embeddings are needed. Then check the final handful against the real permission system just before they enter the prompt. Decide what happens when that check is unavailable: for sensitive content, refuse.
+
+   </details>
+
+7. **When is GraphRAG worth it?**
+
+   <details><summary>Answer</summary>
+
+   For questions about patterns across a large, fairly stable collection, where no passage contains the answer. It is a poor choice for looking up facts, for code, or for data that changes hourly, because a model must read everything at indexing time.
+
+   </details>
+
+8. **"Did the engineer who merged PR 4812 also approve the `billing_v3` migration?" Why does one search fail?**
+
+   <details><summary>Answer</summary>
+
+   The engineer's name is needed for the second lookup and is not in the question. The agent first reads PR 4812, gets the name, then looks up the approvals of `billing_v3`. Both are exact records, so use the source-control API and not a vector index. The answer should cite both.
+
+   </details>
+
+9. **The assistant gives a wrong answer. How do you tell a search failure from a writing failure?**
+
+   <details><summary>Answer</summary>
+
+   Look at what the model received. If the needed passage is missing, no prompt will help: check whether it was in the first 50 (search) or was lost in reranking. If it was there, the fault is in the writing: the model ignored it, misread it, or added something. Measure both separately, with recall for the search and faithfulness to the sources for the answer.
+
+   </details>
 
 ---
 
 ## ✅ Best practices checklist
 
-- [ ] **Hard rule:** Enforce tenant isolation and user/group ACLs (`allowed_principals` + `denied_principals`) **inside the database/search engine `WHERE` predicate** before rows leave storage—never rely on system-prompt instructions or post-LLM filtering for access control.
-- [ ] **Hard rule:** Resolve `user_id`, `tenant_id`, and group memberships strictly from server-verified auth tokens (`JWT`/IdP/OBO), never from LLM-supplied tool arguments.
-- [ ] **Hard rule:** Partition every semantic, retrieval, or response cache by `(tenant_id, acl_principal_hash)` so cached answers never cross permission boundaries.
-- [ ] **Hard rule:** Always pair dense vector search (`HNSW`) with lexical search (`BM25` + code/identifier-preserving tokenization) fused via **RRF (`k = 60`)**—never ship dense-only RAG on technical or financial corpora.
-- [ ] **Hard rule:** Split documents along structural AST boundaries (headings, tables, functions) and repeat Markdown table column headers on every split table continuation chunk.
-- [ ] **Hard rule:** Delete orphaned old chunks atomically (`WHERE doc_id = $1`) whenever re-indexing an edited shorter document.
-- [ ] **Hard rule:** Cap iterative Agentic Search / CRAG loops with an explicit `max_hops = 3` budget and require explicit citation IDs (`[doc_id#chunk]`) or calibrated abstention (`"Insufficient authorized evidence"`).
-- [ ] **Judgement call:** Add **Contextual Retrieval** situating prefixes during ingestion (using prompt caching over the full document) whenever documents rely heavily on hierarchical headings, pronouns, or implicit entity scope.
-- [ ] **Judgement call:** Insert a **Cross-Encoder Reranker** (`Top-50 → Top-8`) whenever end-to-end latency budgets allow `~80–120 ms`—it is the highest-ROI single precision upgrade in RAG.
-- [ ] **Judgement call:** Enable iterative/filter-aware HNSW scans (`pgvector 0.8+` `hnsw.iterative_scan` refilling when `ef_search` candidates get filtered out, or exact-scan fallback for tiny tenant slices) to eliminate filtered ANN zero-result recall starvation.
-- [ ] **Judgement call:** Perform a **live ReBAC/Zanzibar check** on the final `Top-10` chunks when source ACL revocations (deal rooms, HR docs, offboarding) have strict sub-minute compliance SLAs.
-- [ ] **Judgement call:** Reserve **GraphRAG** for global cross-corpus thematic synthesis; default to Contextual Hybrid + Agentic Search (`ripgrep`/SQL/API tools) for factual, multi-hop, and live operational queries.
+- [ ] **Hard rule:** Apply organisation and group permissions inside the search engine, before results are chosen.
+- [ ] **Hard rule:** Take the user's identity from the verified login, never from the model.
+- [ ] **Hard rule:** Include organisation and permissions in every cache key.
+- [ ] **Hard rule:** Combine meaning search with word search for technical, legal or financial text, and keep identifiers whole.
+- [ ] **Hard rule:** Split at headings, tables and functions; repeat table headers.
+- [ ] **Hard rule:** Replace all of a document's pieces together when it changes.
+- [ ] **Hard rule:** Limit search rounds, cite sources, and allow "not found".
+- [ ] **Judgement call:** Add model-written context when passages rely on their surroundings.
+- [ ] **Judgement call:** Add a reranker when the time budget allows; it is often the best single improvement.
+- [ ] **Judgement call:** Check that filtered searches return enough results for the users with the least access.
+- [ ] **Judgement call:** Recheck permissions live for the final results when access can be withdrawn quickly.
+- [ ] **Judgement call:** Use a database for counts, text search for code, and GraphRAG only for broad themes.
+
+The agent can now find and quote what it needs. It also found a clue in chapter 03, *attempt 1 of 1*, which points to a bug in the code. Chapter 06 lets it fix the bug, and builds the walls that make this safe.
 
 ---
 

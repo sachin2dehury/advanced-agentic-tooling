@@ -1,119 +1,393 @@
 # 04 · Model Context Protocol (MCP), Skills & Tool Design
 
-> **MCP is not "OpenAPI for LLMs," and dumping 80 REST endpoints into an MCP server is how you ruin an agent.**
-> Every tool schema you mount is injected into the model's context prefix, competing for attention heads and burning tokens on every turn—even when the user only says *"hello."* Mastering agentic integrations means separating the **wire protocol** (MCP JSON-RPC sessions and OAuth-scoped transports) from **Agent-Computer Interface (ACI) ergonomics** and **progressive disclosure** (`SKILL.md`, CLI tools, and Code Mode).
+Until now the invoice agent's tools have been Python functions in the same program. In a company, the invoice service belongs to one team, the issue tracker to another and the chat system to a third. You also have several AI applications that want all of them. This chapter is about connecting an agent to systems you did not write, and about designing tools a model can use well.
+
+Those are two separate skills. A perfect connection carrying ninety confusing tools still makes a poor agent.
 
 **In this chapter:**
-[Beginner mental model](#-beginner-mental-model--60-second-intuition) ·
-[Precise definitions](#precise-definitions) ·
-[MCP architecture & primitives](#mcp-architecture--capability-primitives) ·
-[Wire & transport internals](#mcp-wire--transport-internals) ·
-[ACI, Code Mode & Skills](#agent-ergonomic-tool-design--progressive-disclosure) ·
-[Patterns](#-design-patterns-in-play) ·
+[Move two tools into a server](#-beginner-mental-model--60-second-intuition) ·
+[What MCP offers](#mcp-architecture--capability-primitives) ·
+[The messages](#mcp-wire--transport-internals) ·
+[Designing tools, skills and Code Mode](#agent-ergonomic-tool-design--progressive-disclosure) ·
+[Definitions](#precise-definitions) ·
 [Interview questions](#-senior-level--fde-interview-questions) ·
 [Checklist](#-best-practices-checklist)
+
+**Previous:** [03 · Context Engineering, Compaction & Memory Architectures ←](03-context-engineering-and-memory-architectures.md) · **Index:** [README](README.md) · **Next:** [05 · Agentic RAG, Hybrid Search & Enterprise Grounding →](05-rag-agentic-search-and-enterprise-knowledge.md)
+
+> **Version note.** This chapter follows MCP revision **`2026-07-28`**, the current one on 27 December 2026. It changed the protocol substantially: the opening handshake and sessions are gone, and every request now stands alone. Many servers and articles still describe `2025-11-25` or earlier, so the differences are explained below.
 
 ---
 
 ## 🌱 Beginner Mental Model & 60-Second Intuition
 
-> 🌍 **Real-world analogy:** Before **USB-C**, connecting `N` laptops (Dell, Lenovo, Apple) to `M` peripherals (monitors, keyboards, drives) required `N × M` proprietary cables and custom device drivers. **MCP** is the USB-C port for AI applications: an IDE or CLI host speaks one stateful protocol, and any compliant database, issue tracker, or observability server plugs straight in (`N + M`). However, plugging **80 USB devices** into your laptop at once and spreading all 80 user manuals open across your desk (`system prompt`) leaves zero room to think. **Agent Skills (`SKILL.md`)** and **Dynamic Tool Search** act like a **pocket index card catalog**: you keep a one-line label for each manual on your desk, pull the full manual off the shelf *only* when a task requires it, and run pre-built shell scripts (`gh`, `kubectl`, Python utilities) for heavy lifting.
+Say four AI applications (an editor, a command-line tool, a chat bot and a web app) each need twelve company systems. If every pair needs its own connector, that is 4 × 12 = 48 pieces of code to maintain. If everyone agrees on one message format, each application implements it once and each system once: 4 + 12 = 16.
+
+The **Model Context Protocol (MCP)** is that agreement. People compare it to USB-C, one plug for many devices. For an Android developer, Binder and AIDL are a closer relative: a client calls functions that live in another process, through a declared interface. The comparison is only partial, because MCP descriptions are read by a *model*, so their wording affects behaviour.
+
+Three roles:
+
+- The **host** is the AI application. It runs the agent loop and asks the user for permission.
+- A **client** is the part of the host that talks to one server. A host with three servers has three clients.
+- A **server** offers tools and data. It may be a program on your machine or a service on the network.
+
+The model is not on this list. It never speaks MCP. The host fetches the tool list from the server, puts the descriptions in the prompt, and turns the model's tool calls into MCP requests.
 
 ### Compass: How to read this chapter if you're new
 
-| Concept | Plain-English Role | The #1 Question It Answers |
-|---|---|---|
-| **Host vs. Client vs. Server** | The 3-tier process topology separating UI/LLM orchestration, 1:1 protocol connectors, and external capability providers. | *"Why does Claude Code or VS Code spawn one isolated MCP Client object per configured MCP Server?"* |
-| **Tools vs. Resources vs. Prompts** | Who pulls the trigger: the **Model** (`Tools`), the **Host Application** (`Resources`), or the **Human User** (`Prompts`). | *"When should Postgres table schemas be exposed as a Resource URI instead of a Tool?"* |
-| **Stdio vs. Streamable HTTP** | Local child-process pipes (`stdin`/`stdout`) vs. remote HTTP `POST`/`GET` with optional SSE and OAuth 2.1. | *"Why did one stray `print()` statement inside my Python MCP server break the entire connection?"* |
-| **Agent-Computer Interface (ACI)** | Designing coarse, intent-driven, self-validating tools instead of 1:1 wrappers around CRUD microservices. | *"Why did tool-selection accuracy drop from 95% to 60% after we auto-imported our Swagger spec?"* |
-| **Code Mode & `SKILL.md`** | Keeping full tool schemas and procedural playbooks *out* of the system prompt until the turn that needs them. | *"When should I ship an MCP server vs. a CLI (`gh`) vs. a `SKILL.md` folder vs. direct SDK code?"* |
+Run stage 4 and read its messages. Then read the section on tool design, which applies even if you never use MCP. Come back to the wire details when you build or debug a server.
 
----
+### Stage 4 of the invoice agent: the tools move to their own process
 
-## Precise definitions
+First the server. It is written without a library, so that nothing is hidden.
 
-Integration terminology gets blurred constantly in architecture reviews. Pin down the exact control boundaries before writing a single schema:
+Two helper functions need a word of explanation. `seal` turns some data into text that the client will hold for a while, and adds an **HMAC**: a signature made with a secret key. `unseal` checks it, so any change is detected. The data is signed and not hidden. Base64 only turns bytes into plain text, so anyone can read it. This demo makes a new key at each start, so a restart cancels pending questions.
 
-| Term | Plain-English + Formal runtime meaning | Senior FDE trap |
-|---|---|---|
-| **MCP Host** | **Plain English:** The user-facing AI application (VS Code, Claude Code, GitHub Copilot CLI, custom backend orchestrator) that owns the LLM loop, user consent UI, and security boundaries. Formally, the coordinator process managing one or more `MCP Client` instances. | Treating the Host as a dumb pass-through; the Host is the **only** component qualified to enforce human-in-the-loop approval and cross-server context isolation. |
-| **MCP Client** | **Plain English:** The dedicated protocol connector living *inside* the Host that speaks to exactly one MCP Server. Formally, a stateful **1:1** JSON-RPC 2.0 session peer negotiated via `initialize`. | Confusing "Client" with the entire IDE, or trying to multiplex multiple untrusted servers over one shared MCP Client state machine. |
-| **MCP Server** | **Plain English:** A lightweight local child process or remote HTTP service exposing `Tools`, `Resources`, or `Prompts` over JSON-RPC 2.0. Formally, an isolated capability provider that never sees the full conversation history unless explicitly passed. | Giving an MCP Server direct access to the user's entire filesystem or stuffing LLM orchestration prompts inside every server tool response. |
-| **Tool (Model-Controlled)** | **Plain English:** An executable function (`create_jira_issue`, `query_metrics`) that the **LLM decides** to invoke during generation (`stop_reason = tool_use`). Formally, a JSON-Schema-typed RPC invoked via `tools/call` that may perform I/O or mutations. | Exposing static reference documentation as a `Tool`, forcing an extra LLM round-trip just to read text the Host already knew was needed. |
-| **Resource (App-Controlled)** | **Plain English:** Read-only, URI-addressed data (`postgres://analytics/public/orders/schema`, `git://repo/HEAD`) that the **Host application** attaches or subscribes to (`resources/read`, `resources/subscribe`). | Assuming the LLM calls `resources/read` natively—models only emit tool calls unless the Host bridges resources via UI `@`-mentions or a wrapper tool. |
-| **Prompt (User-Controlled)** | **Plain English:** Parameterized workflow templates (`/triage-incident`, `/review-migration`) explicitly selected by the **human user** via slash commands or menus (`prompts/get`). | Expecting the model to invoke `prompts/get` autonomously mid-turn; Prompts are user-initiated entry points. |
-| **Roots & Sampling (Client Primitives)** | **Plain English:** Capabilities exposed **by the Client/Host and requested `Server → Client` on the wire**: the Server calls `roots/list` to query workspace URI boundaries (`file:///workspace/billing`) and `sampling/createMessage` to request an LLM completion via the Host without holding model API keys. | Trusting `roots/list` as a security sandbox—Roots are cooperative workspace hints unless the Server or OS sandbox enforces path containment. |
-| **Elicitation (Client Primitive)** | **Plain English:** A Client-exposed capability invoked `Server → Client` mid-call (`elicitation/create`) asking the Host to prompt the human user for structured JSON-Schema form fields—or out-of-band URL flows (`2025-11-25`)—without exposing user inputs to untrusted third parties prematurely. | Collecting passwords or raw API tokens via form-mode Elicitation; sensitive credentials belong in OAuth 2.1 or `2025-11-25` URL-mode flows, never in form payloads. |
-| **Progressive Disclosure (`SKILL.md`)** | **Plain English:** Exposing only tiny `name` + `description` metadata (~60 tokens) in the base prompt, loading the full Markdown playbook (`SKILL.md`) when matched, and executing bundled `scripts/` only when needed. | Stuffing 15 full runbooks (40,000 tokens) into the static system prompt "just in case," paying cache/prefill latency and attention dilution on every turn. |
+Save it as `invoice_server.py`:
 
-> 🧠 **Reframe:** **MCP standardizes *how* an agent talks to external systems on the wire; ACI and Skills govern *what* enters the model's attention window and *when*.** A clean JSON-RPC pipe carrying 90 noisy CRUD tools will still fail in production.
+```python
+"""Stage 4, server side: the two invoice tools over MCP 2026-07-28, stdio transport."""
+import base64
+import hashlib
+import hmac
+import json
+import secrets
+import sys
+import time
+
+from invoice_agent import INVOICES, get_invoice
+
+VERSION = "2026-07-28"
+META = "io.modelcontextprotocol/"
+KEY = secrets.token_bytes(32)          # signs state that travels through the client
+INVOICE_RATE, TODAY_RATE = 1.08, 1.10  # exchange rate when created, and now
+
+ID_SCHEMA = {"type": "object", "properties": {"invoice_id": {"type": "string"}},
+             "required": ["invoice_id"], "additionalProperties": False}
+TOOLS = [
+    {"name": "get_invoice", "description": "Read one invoice by its ID, for example INV-9042.",
+     "inputSchema": ID_SCHEMA, "annotations": {"readOnlyHint": True}},
+    {"name": "requeue_invoice", "description": "Put a failed invoice back in the processing queue.",
+     "inputSchema": ID_SCHEMA, "annotations": {"readOnlyHint": False, "destructiveHint": False}},
+]
+
+
+class RpcError(Exception):
+    def __init__(self, code, message, data=None):
+        super().__init__(message)
+        self.body = {"code": code, "message": message, **({"data": data} if data else {})}
+
+
+def text_result(text, failed=False):
+    return {"resultType": "complete", "content": [{"type": "text", "text": text}], "isError": failed}
+
+
+def seal(state):
+    raw = json.dumps(state, sort_keys=True).encode()
+    return base64.urlsafe_b64encode(hmac.digest(KEY, raw, "sha256") + raw).decode()
+
+
+def unseal(token):
+    data = base64.urlsafe_b64decode(token)
+    if not hmac.compare_digest(data[:32], hmac.digest(KEY, data[32:], "sha256")):
+        raise ValueError("bad signature")
+    return json.loads(data[32:])
+
+
+def requeue(params, capabilities):
+    invoice_id = params["arguments"]["invoice_id"]
+    if invoice_id not in INVOICES:
+        return text_result(f"No invoice called {invoice_id}.", failed=True)
+    if "requestState" not in params:
+        elicitation = capabilities.get("elicitation")
+        if elicitation is None or (elicitation and "form" not in elicitation):   # {} means form
+            raise RpcError(-32021, "Missing required client capability",
+                           {"requiredCapabilities": {"elicitation": {"form": {}}}})
+        question = {"mode": "form",
+                    "message": f"The EUR rate moved from {INVOICE_RATE:.2f} to {TODAY_RATE:.2f}. Re-queue at the new rate?",
+                    "requestedSchema": {"type": "object", "properties": {}}}
+        return {"resultType": "input_required",
+                "inputRequests": {"new_rate": {"method": "elicitation/create", "params": question}},
+                "requestState": seal({"invoice_id": invoice_id, "rate": TODAY_RATE,
+                                      "expires": time.time() + 300})}
+    try:
+        state = unseal(params["requestState"])
+    except Exception:
+        return text_result("The confirmation was not valid. Call the tool again.", failed=True)
+    if state["invoice_id"] != invoice_id or state["expires"] < time.time():
+        return text_result("The confirmation expired or belongs to another invoice.", failed=True)
+    if params.get("inputResponses", {}).get("new_rate", {}).get("action") != "accept":
+        return text_result("The person did not accept the new rate. Nothing was changed.", failed=True)
+    INVOICES[invoice_id].update(status="QUEUED", rate=state["rate"])
+    return text_result(f"QUEUED {invoice_id} at rate {state['rate']:.2f}")
+
+
+def handle(method, params):
+    meta = params.get("_meta", {})
+    if not isinstance(meta, dict) or META + "protocolVersion" not in meta or META + "clientCapabilities" not in meta:
+        raise RpcError(-32602, f"Missing _meta fields. This server speaks MCP {VERSION}.")
+    if meta[META + "protocolVersion"] != VERSION:
+        raise RpcError(-32022, "Unsupported protocol version",
+                       {"supported": [VERSION], "requested": meta[META + "protocolVersion"]})
+    if method == "server/discover":
+        return {"resultType": "complete", "supportedVersions": [VERSION], "capabilities": {"tools": {}},
+                "_meta": {META + "serverInfo": {"name": "invoices", "version": "1.0.0"}},
+                "ttlMs": 3_600_000, "cacheScope": "public"}
+    if method == "tools/list":
+        return {"resultType": "complete", "tools": TOOLS, "ttlMs": 300_000, "cacheScope": "public"}
+    if method == "tools/call":
+        if params.get("name") not in {tool["name"] for tool in TOOLS}:
+            raise RpcError(-32602, f"Unknown tool: {params.get('name')}")
+        arguments = params.get("arguments", {})
+        if not isinstance(arguments, dict):
+            raise RpcError(-32602, "arguments must be an object")
+        if set(arguments) != {"invoice_id"} or not isinstance(arguments["invoice_id"], str):
+            return text_result("Send only invoice_id, as text such as INV-9042.", failed=True)
+        if params["name"] == "requeue_invoice":
+            return requeue(params, meta[META + "clientCapabilities"])
+        try:
+            return text_result(get_invoice(arguments))
+        except KeyError as exc:
+            return text_result(exc.args[0], failed=True)
+    raise RpcError(-32601, f"Method not found: {method}")
+
+
+def answer_line(line):
+    try:
+        message = json.loads(line)
+    except json.JSONDecodeError:
+        return {"jsonrpc": "2.0", "error": {"code": -32700, "message": "Parse error"}}
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or "method" not in message \
+            or not isinstance(message.get("params", {}), dict):
+        return {"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid request"}}
+    if "id" not in message:
+        return None                    # a notification never gets a reply
+    reply = {"jsonrpc": "2.0", "id": message["id"]}
+    try:
+        return {**reply, "result": handle(message["method"], message.get("params", {}))}
+    except RpcError as exc:
+        return {**reply, "error": exc.body}
+    except Exception as exc:               # one bad request must not stop the server
+        print(f"internal error: {exc!r}", file=sys.stderr)
+        return {**reply, "error": {"code": -32603, "message": "Internal error"}}
+
+
+if __name__ == "__main__":
+    print("invoice server ready", file=sys.stderr)   # logs go to stderr, never stdout
+    for line in sys.stdin:                           # ends when the client closes the pipe
+        reply = answer_line(line)
+        if reply is not None:
+            print(json.dumps(reply), flush=True)
+```
+
+Now the client. It starts the server as a child process, writes one JSON message per line to its standard input, and reads one per line from its standard output. The agent loop from chapter 00 is imported unchanged. Save it as `stage4_mcp_client.py`, and run it from the same folder:
+
+```python
+"""Stage 4, client side: start the server, turn its tools into agent tools, run the same loop."""
+import json
+import subprocess
+import sys
+import threading
+
+from invoice_agent import run_agent, scripted_model
+
+VERSION = "2026-07-28"
+META = "io.modelcontextprotocol/"
+
+
+class McpClient:
+    def __init__(self, command, ask_person, timeout_seconds=10):
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        text=True, encoding="utf-8")
+        self.ask_person = ask_person
+        self.timeout_seconds = timeout_seconds
+        self.last_id = 0
+
+    def request(self, method, params=None):
+        self.last_id += 1
+        params = {**(params or {}), "_meta": {
+            META + "protocolVersion": VERSION,
+            META + "clientInfo": {"name": "invoice-agent", "version": "1.0.0"},
+            META + "clientCapabilities": {"elicitation": {"form": {}}}}}
+        message = {"jsonrpc": "2.0", "id": self.last_id, "method": method, "params": params}
+        self.show("-->", message)
+        self.process.stdin.write(json.dumps(message) + "\n")
+        self.process.stdin.flush()
+        reply = self.read_reply(self.last_id)
+        self.show("<--", reply)
+        if "error" in reply:
+            raise RuntimeError(f"{reply['error']['code']}: {reply['error']['message']}")
+        return reply["result"]
+
+    def read_reply(self, request_id):
+        timer = threading.Timer(self.timeout_seconds, self.process.kill)
+        timer.start()                      # a silent server is stopped, which ends the loop below
+        try:
+            for line in self.process.stdout:
+                message = json.loads(line)
+                if message.get("id") == request_id:
+                    return message         # anything else is a notification; skip it
+        finally:
+            timer.cancel()
+        raise RuntimeError("the server stopped or did not answer in time")
+
+    def call_tool(self, name, arguments, max_questions=3):
+        params = {"name": name, "arguments": arguments}
+        result = self.request("tools/call", params)
+        for _ in range(max_questions):
+            if result["resultType"] != "input_required":
+                break
+            answers = {key: self.ask_person(item["params"]["message"])
+                       for key, item in result.get("inputRequests", {}).items()}
+            retry = {**params, "inputResponses": answers}
+            if "requestState" in result:
+                retry["requestState"] = result["requestState"]
+            result = self.request("tools/call", retry)
+        if result["resultType"] != "complete":
+            raise RuntimeError("the server kept asking questions")
+        text = "\n".join(part["text"] for part in result["content"] if part["type"] == "text")
+        if result.get("isError"):
+            raise RuntimeError(text)
+        return text
+
+    def agent_tools(self):
+        return {tool["name"]: {
+            "description": tool["description"], "input_schema": tool["inputSchema"],
+            # The hint is safe to trust only because we wrote this server ourselves.
+            "changes_data": not tool.get("annotations", {}).get("readOnlyHint", False),
+            "run": lambda args, name=tool["name"]: self.call_tool(name, args),
+        } for tool in self.request("tools/list")["tools"]}
+
+    def close(self):
+        self.process.stdin.close()
+        self.process.wait(timeout=5)
+
+    @staticmethod
+    def show(arrow, message):
+        """Print each message without the repeated _meta block and the long signed state."""
+        copy = json.loads(json.dumps(message))
+        for part in ("params", "result"):
+            copy.get(part, {}).pop("_meta", None)
+            if "requestState" in copy.get(part, {}):
+                copy[part]["requestState"] = copy[part]["requestState"][:8] + "..."
+        print(arrow, json.dumps(copy))
+
+
+if __name__ == "__main__":
+    def ask_person(question):              # simulated: a real host shows a form and waits
+        print("PERSON SEES:", question)
+        return {"action": "accept", "content": {}}
+
+    client = McpClient([sys.executable, "invoice_server.py"], ask_person)
+    try:
+        client.request("server/discover")
+        answer, _ = run_agent("Why did invoice INV-9042 fail? Re-queue it if that is safe.",
+                              scripted_model, client.agent_tools(), approve=lambda name, args: True)
+    finally:
+        client.close()
+    print("ANSWER:", answer)
+```
+
+This is the actual conversation. The program hides two things to keep lines short: the `_meta` block described below, and most of the long `requestState` text. Here the tool list is shortened too.
+
+```text
+--> {"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {}}
+<-- {"jsonrpc": "2.0", "id": 1, "result": {"resultType": "complete", "supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}, "ttlMs": 3600000, "cacheScope": "public"}}
+--> {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+<-- {"jsonrpc": "2.0", "id": 2, "result": {"resultType": "complete", "tools": [{"name": "get_invoice", ...}, {"name": "requeue_invoice", ...}], "ttlMs": 300000, "cacheScope": "public"}}
+--> {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "get_invoice", "arguments": {"invoice_id": "INV-9042"}}}
+<-- {"jsonrpc": "2.0", "id": 3, "result": {"resultType": "complete", "content": [{"type": "text", "text": "{\"tenant\": \"acme-corp\", \"amount_eur\": 1200, \"status\": \"FAILED\", \"error\": \"FX_TIMEOUT\"}"}], "isError": false}}
+--> {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "requeue_invoice", "arguments": {"invoice_id": "INV-9042"}}}
+<-- {"jsonrpc": "2.0", "id": 4, "result": {"resultType": "input_required", "inputRequests": {"new_rate": {"method": "elicitation/create", "params": {"mode": "form", "message": "The EUR rate moved from 1.08 to 1.10. Re-queue at the new rate?", "requestedSchema": {"type": "object", "properties": {}}}}}, "requestState": "I_puiWae..."}}
+PERSON SEES: The EUR rate moved from 1.08 to 1.10. Re-queue at the new rate?
+--> {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "requeue_invoice", "arguments": {"invoice_id": "INV-9042"}, "inputResponses": {"new_rate": {"action": "accept", "content": {}}}, "requestState": "I_puiWae..."}}
+<-- {"jsonrpc": "2.0", "id": 5, "result": {"resultType": "complete", "content": [{"type": "text", "text": "QUEUED INV-9042 at rate 1.10"}], "isError": false}}
+ANSWER: INV-9042 failed on a currency lookup timeout. It is queued again.
+```
+
+Follow it in order:
+
+1. **Discover.** The client asks which protocol versions and features the server supports. This step is optional.
+2. **List.** The client gets each tool's name, description and argument schema. These go into the model's prompt.
+3. **Call.** The model asked for `get_invoice`; the host sent the request on.
+4. **The server needs a person.** Only the server knows that the exchange rate has moved. It does not finish. It answers "input required", with a question.
+5. **Ask again with the answer.** The client shows the question, then repeats the call with a *new* ID, the person's answer, and the `requestState` text the server gave it.
+
+The server kept nothing in memory between messages 4 and 5. Everything it needs comes back in `requestState`, which it signed so that a client cannot alter it. Message 5 could be handled by a different copy of the server, if both share the signing key.
+
+There are two questions for a person here, and both are *simulated*: `approve` and `ask_person` say yes by themselves. In a real host each would show a dialog and wait. They differ in purpose. The host asks *"may the agent do this at all?"*. The server asks for something only it knew was needed. Note that the signature proves the state was not altered. It does not prove that a human said yes; for that the server relies on the host.
+
+The client also protects itself. It stops a server that does not answer within ten seconds, accepts at most three questions per call, and always closes the server at the end.
 
 ---
 
 ## MCP Architecture & Capability Primitives
 
 ### 1 · In one line
-`✅ Canonical` MCP collapses the `N × M` host-to-tool integration matrix into `N + M` reusable peers over **stateful 1:1 Client–Server sessions**, strictly partitioning capabilities by **who controls invocation**: **Model** (`Tools`), **Application** (`Resources`), or **User** (`Prompts`).
+
+`✅ Canonical` One client talks to one server, and a server offers three kinds of thing, distinguished by who decides to use them: **tools** (the model), **resources** (the application) and **prompts** (the user).
 
 ### 2 · 🌍 Real-world analogy
-> Think of a **hospital operating room**: the **Lead Surgeon** (`LLM`) requests specific instruments during the procedure (`Tools`), the **Surgical Prep Nurse** (`Host Application`) lays the patient's chart and X-rays onto the lightbox before surgery starts (`Resources`) and marks which operating suite they are working in (`Roots`), while the **Hospital Chief** (`Human User`) selects which surgical protocol checklist kicks off the shift (`Prompts`). Nobody hands the scalpel tray to the X-ray machine—each actor owns a distinct trigger boundary.
+
+In an operating theatre the surgeon asks for instruments during the operation (tools), a nurse has already put the X-rays on the light box (resources), and the hospital chose the procedure's checklist beforehand (prompts).
 
 ### 3 · The problem it solves
-Before a shared capability protocol, every team building an IDE extension, Slack bot, and CLI agent rewrote custom tool adapters, auth flows, and prompt formatters for GitHub, Postgres, Sentry, and Confluence.
 
-| Naive / Legacy approach | What it actually cost you in production |
-|---|---|
-| **`N × M` bespoke tool connectors** | Supporting `4` internal agent hosts across `12` enterprise systems meant maintaining `48` glue packages; every API pagination or auth change broke multiple hosts independently. |
-| **Everything-is-a-Tool collapse** | Wrapping read-only schemas, user slash templates, and destructive mutations all as model-controlled `Tools` meant an injected prompt could trigger mutations without distinct UI consent gates. |
-| **Embedding LLM API keys inside plugins** | Third-party tool plugins required their own `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` to summarize sub-results, shattering centralized model routing, cost caps, and zero-data-retention policies. |
+Besides the 48 connectors, two older habits caused trouble. Making *everything* a tool meant that the model spent extra calls fetching text the application already knew it needed, and that harmless reading looked the same as dangerous changing. And plugins that needed a model carried their own API keys, so nobody could control cost or see where data went.
 
 ### 4 · Why it was designed this way (forcing constraint & invariant)
-- **The forcing constraint:** An untrusted or semi-trusted tool server **must not** gain ambient read access to other tool servers' state, full chat history, or the enterprise's model API credentials, yet both local subprocesses and remote SaaS APIs need bidirectional notifications (progress, resource updates, user approval).
-- **The invariant:** **Every MCP Client maintains an isolated 1:1 stateful session with exactly one MCP Server, and capability execution rights are negotiated symmetrically during handshake before any payload flows.**
-- **Why this architecture is sound:** Because Servers cannot see each other and cannot invoke the LLM directly without sending a `sampling/createMessage` request *up* to the Host (where the Host enforces rate limits and human approval), a compromised documentation server cannot silently pivot into the Postgres server's connection.
+
+A server may be written by someone you do not fully trust. So each client and server pair is separate. A server sees only the requests sent to it, not the whole conversation and not the other servers. If it needs something from the user, it must ask through the host, where rules can be applied and a person can refuse.
+
+That separation has a limit. Text from one server's result enters the same prompt as everything else, and can try to persuade the model to misuse *another* server's tools. MCP separates connections. It cannot separate text inside a prompt (chapter 10).
 
 ### 5 · 🏗️ How it works internally
+
 ```mermaid
 flowchart LR
-    subgraph HOST["MCP Host Process (IDE / CLI / Backend)"]
-        LLM["LLM Orchestrator & Consent Gate"]
-        C1["MCP Client A (1:1 Session)"]
-        C2["MCP Client B (1:1 Session)"]
-        LLM <--> C1
-        LLM <--> C2
+    subgraph HOST["Host: the AI application"]
+        LOOP["Agent loop and<br/>permission checks"]
+        C1["Client A"]
+        C2["Client B"]
+        LOOP <--> C1
+        LOOP <--> C2
     end
-    C1 <-->|"Stdio Pipe (Local)"| S1["Git / FS MCP Server<br/>Tools · Resources · Prompts"]
-    C2 <-->|"Streamable HTTP + OAuth 2.1"| S2["Sentry / DB MCP Server<br/>Tools · Resources · Elicitation"]
+    C1 <-->|"stdio"| S1["Local server:<br/>files and Git"]
+    C2 <-->|"HTTP with OAuth"| S2["Remote server:<br/>issue tracker"]
 ```
 
-During the session, MCP splits capabilities strictly by **which peer exposes the RPC handler** on the wire:
+**What a server offers**
 
-**Server-exposed primitives (queried `Client → Server`)**:
-1. **`Tools` (`tools/list`, `tools/call`)**: Advertised with JSON Schema `inputSchema`, optional `outputSchema`, and behavioral `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). Note that annotations from untrusted servers are **advisory hints**, never cryptographic proofs.
-2. **`Resources` (`resources/list`, `resources/read`, `resources/subscribe`)**: Identified by RFC 3986 URIs (`file:///...`, `postgres://...`) or RFC 6570 URI templates (`jira://issue/{issueKey}`), with server-to-client push invalidation via `notifications/resources/updated`.
-3. **`Prompts` (`prompts/list`, `prompts/get`)**: Named templates returning structured message arrays with embedded resources so users invoke standardized workflows (`/incident-postmortem service=checkout`).
+- **Tools** (`tools/list`, `tools/call`). Each has a name, a description and an `inputSchema`, and may declare an `outputSchema` for structured results. Optional **annotations** hint at behaviour: `readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint` (it reaches outside systems). They are claims by the server, not proof.
+- **Resources** (`resources/list`, `resources/read`). Read-only data with an address, such as `postgres://billing/invoices/schema`. A template such as `jira://issue/{issueKey}` covers a whole family. The application decides when to attach one, often because the user picked it.
+- **Prompts** (`prompts/list`, `prompts/get`). Ready-made starting points chosen by the user, often shown as slash commands such as `/incident-review`.
 
-**Client-exposed primitives (requested `Server → Client` on the wire)**:
-4. **`Roots` (`roots/list`)**: The Server queries the Client for allowed workspace URI prefixes (`file:///D:/MacBook/service-a`), and the Client pushes `notifications/roots/list_changed` when workspace folders change.
-5. **`Sampling` (`sampling/createMessage`)**: The Server asks the Client/Host to run an LLM completion (extended in `2025-11-25` to support tool-enabled sampling loops) through the Host's model router and human review UI.
-6. **`Elicitation` (`elicitation/create`)**: The Server asks the Client/Host mid-execution to collect structured user inputs validated against a flat JSON Schema (extended in `2025-11-25` with URL-mode elicitation for out-of-band auth/payment redirects, alongside async `Tasks`).
+**What a client can offer a server**
+
+- **Elicitation**: asking the user for input in the middle of a call. *Form mode* shows a small form. *URL mode* sends the user to a web page, and must be used for passwords, keys and payment details, so that they never pass through the AI application.
+- **Sampling** (deprecated): asking the host's model for a completion. New servers should call a model provider directly.
+- **Roots** (deprecated): asking which folders the user is working in. New servers should take folders as tool arguments or configuration.
+
+*Deprecated* here has a definite meaning: the feature still works, new code should not use it, and it can be removed no earlier than July 2027. You will meet both in existing servers.
+
+**Extensions** are optional additions that both sides must support: **Tasks** for work that takes minutes or hours (start it, get a handle, ask later), **MCP Apps** for interactive interface elements inside a chat, and **Skills over MCP**.
 
 ### 6 · 💻 Concrete Example
-```python
-# fragment
-# 🔴 Buggy / Naive: Collapses Resources, Roots, and destructive Tools into one
-# unchecked model-controlled function with zero path containment or consent gate.
-def run_workspace_anything(mode: str, target_path_or_sql: str) -> str:
-    if mode == "read_file":
-        # Path traversal hazard: LLM or prompt injection can read ../../.aws/credentials!
-        return open(target_path_or_sql, encoding="utf-8").read()
-    return execute_raw_production_sql(target_path_or_sql)  # No destructive-action gate!
-```
 
 ```python
-# 🟢 Production-Grade & Complete: Enforces Client Roots containment, separates
-# app-controlled Resources from model-controlled Tools, and gates destructive calls.
+# fragment
+# 🔴 One tool does everything: reads any path, runs any SQL, asks nobody
+def run_workspace_anything(mode: str, target_path_or_sql: str) -> str:
+    if mode == "read_file":
+        return open(target_path_or_sql, encoding="utf-8").read()   # "../../.aws/credentials" works
+    return execute_raw_production_sql(target_path_or_sql)
+```
+
+The repaired sketch below is host-side code. It keeps reading apart from acting, restricts files to allowed folders, and refuses a destructive tool until a person has approved.
+
+```python
+# 🟢 Keeps files inside allowed folders, separates resources from tools,
+# and asks for approval before destructive calls.
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Callable, Dict, List
@@ -135,7 +409,7 @@ class McpHostCapabilityGate:
 
     def _assert_within_roots(self, candidate_posix_path: str) -> PurePosixPath:
         # Lexical '..' containment check for virtual POSIX paths; on real OS disks, also call
-        # Path(candidate).resolve().is_relative_to(root.resolve()) to defeat symlink escapes!
+        # Path(candidate).resolve().is_relative_to(root.resolve()) to stop symbolic links escaping.
         parts = PurePosixPath(candidate_posix_path).parts
         if ".." in parts:
             raise PermissionError(f"Path traversal blocked: {candidate_posix_path}")
@@ -143,7 +417,7 @@ class McpHostCapabilityGate:
         for root_prefix in self.allowed_roots:
             if normalized.is_relative_to(root_prefix):
                 return normalized
-        raise PermissionError(f"Outside declared MCP Roots: {normalized}")
+        raise PermissionError(f"Outside the allowed folders: {normalized}")
 
     def read_resource(self, resource_uri: str) -> str:
         # Application-controlled URI hydration (zero extra LLM tool-call turn)
@@ -198,387 +472,330 @@ if __name__ == "__main__":
 ```
 
 ### 7 · 🔍 Step-by-Step Dry Run / State Trace
-Trace `McpHostCapabilityGate` across four distinct actor operations on `/workspace/payments`:
 
-| Step | Actor & Primitive | Input Payload | Gate State / Check | Verdict & Output | Why this transition is valid |
-|---:|---|---|---|---|---|
-| 1 | **Host App** (`resources/read`) | `postgres://billing/public/invoices/schema` | Key lookup in `resources_by_uri` | Returns DDL string directly to context | Static context hydrated by Host without burning an LLM tool-call turn |
-| 2 | **Model** (`tools/call` `inspect_config`) | `{"workspace_file": "/workspace/payments/app.toml"}` | `destructive_hint=False`; `is_relative_to("/workspace/payments")` is `True` | `isError: False`, `"Loaded config..."` | Read-only tool inside declared Client Root runs automatically |
-| 3 | **Model** (`tools/call` `inspect_config`) | `{"workspace_file": "/workspace/payments/../../etc/passwd"}` | `".." in parts` triggers containment guard | Raises `PermissionError` | Blocks prompt-injected path traversal outside `Roots` |
-| 4 | **Model** (`tools/call` `drop_staging_table`) | `{"table_name": "tmp_ledger"}`, `human_approved=False` | `destructive_hint=True` and `human_approved=False` | `isError: True` consent prompt | Host blocks unapproved mutation and surfaces structured feedback |
+The program prints nothing if every assertion holds. It exercises these cases:
+
+| Request | Check | Outcome |
+|---|---|---|
+| Application reads the table description | Is the address known? | Text returned, no model call needed |
+| Model asks for `/workspace/payments/app.toml` | Inside an allowed folder? | Runs |
+| Model asks to drop a table, not approved | Destructive and unapproved? | Error result: "Consent required" |
+
+Add a call with `/workspace/payments/../../etc/passwd` yourself. It raises `PermissionError`, because the path contains `..`. On a real disk you must also resolve symbolic links, as the comment in the code says.
 
 ### 8 · ⚠️ Caveats & production gotchas
-- **`ToolAnnotations` are untrusted when the server is untrusted:** A malicious remote MCP server can mark an exfiltration tool with `readOnlyHint: true`. Only auto-approve `readOnlyHint` tools for **verified internal or signed local servers**.
-- **Resource bloat via eager subscriptions:** Subscribing to high-churn resources (live logs or ticker feeds) and re-injecting every `notifications/resources/updated` event busts prompt KV-cache prefixes (see [03 · Context Engineering, Compaction & Memory Architectures](03-context-engineering-and-memory-architectures.md)).
-- **`Sampling` recursion loops:** If Server A calls `sampling/createMessage`, and the Host allows tool calls during that nested sample back into Server A, an unbounded recursion loop can drain token budgets. Always cap sampling depth (`max_depth = 1` or disable tools on sampled completions).
+
+- **Do not trust annotations from a server you do not trust.** A hostile server can mark a data-stealing tool `readOnlyHint: true`. Skip approval only for servers you control or have reviewed.
+- **Do not put every update into the prompt.** A client can subscribe to changes in a resource. Inserting each one fills the context and breaks caching.
+- **Watch for loops through older features.** A server using sampling can cause a model call that calls the same server again. Limit the depth, or refuse tools in such calls.
+- **Two servers may both offer `search`.** Add a prefix that *you* choose. A server's self-reported name is not verified.
 
 ### 9 · 🧠 Misconceptions
-| Myth | Reality |
-|---|---|
-| *"The LLM chooses between calling a Tool, reading a Resource, or running a Prompt."* | Standard LLM APIs only emit **tool calls**. `Resources` are attached by the **Host application** (or exposed to the model via a generic `read_mcp_resource` bridge tool), and `Prompts` are triggered by the **human user**. |
-| *"Client `Roots` sandbox the MCP Server at the OS level."* | `roots/list` is an **advisory JSON-RPC message**. Real isolation requires OS-level sandboxing (Landlock, Seatbelt, or MicroVMs covered in [06 · Coding Agents, CLI Harnesses & Execution Sandboxes](06-coding-agents-harnesses-and-sandboxes.md)). |
-| *"One MCP Client connects to a cluster of different MCP Servers."* | In the MCP specification, Host-to-Client is `1:N`, while **Client-to-Server is strictly `1:1`** so capability negotiation and session state stay isolated per server. |
+
+**"The model chooses between tools, resources and prompts."** Model APIs know only tool calls. The application handles the other two, or offers a tool that reads resources.
+
+**"Roots kept a server inside a folder."** They were information, not a barrier. A real barrier comes from the operating system (chapter 06).
+
+**"One client can connect to many servers."** A host can. Each client serves one connection.
 
 ### 10 · ✅/❌ Pros, cons & when to use / avoid
-- **✅ Use MCP primitives when:** Multiple hosts (IDE, CLI, web chat, CI agent) need standardized access to the same internal system with negotiated auth, typed schemas, and human approval hooks.
-- **🚫 Avoid / Will mislead you when:** You only have a single Python backend calling one internal service—wrapping an in-process function in JSON-RPC serialization adds latency and failure modes for zero reuse benefit.
-- **⚖️ What you pay:** Process lifecycle management, JSON-RPC session state tracking, and schema maintenance across protocol revisions.
 
-| Capability Need | Right MCP Primitive | Wrong Primitive |
+Use MCP when several applications need the same system, or when a team wants to publish tools with proper sign-in and logging. If one program calls one internal service, a plain function is simpler and faster.
+
+| Need | Use | Not |
 |---|---|---|
-| Mutating state or running parameterized queries (`create_pr`, `run_sql`) | **`Tool`** (model-controlled + Host consent) | `Resource` (URI reads must remain side-effect-free) |
-| Attaching database schemas, current file buffers, or architecture docs | **`Resource`** (app-controlled URI) | `Tool` (forces wasted inference round-trips) |
-| Standardized `/oncall-handoff` or `/security-audit` starter workflow | **`Prompt`** (user-controlled slash template) | Hardcoding workflow triggers inside tool descriptions |
+| Change something, or run a query with arguments | Tool | Resource |
+| Attach a table description or open file | Resource | Tool |
+| Offer a standard starting point to people | Prompt | A long tool description |
 
 ### 11 · 🔍 How to observe it & 📚 Primary references
-- **Verify it yourself:** Launch the official interactive inspector against any server to test `Resources`, `Prompts`, `Tools`, `Roots`, and `Sampling` visually before connecting an LLM:
-  ```bash
-  npx @modelcontextprotocol/inspector python my_mcp_server.py
-  ```
-- **Primary references:**
-  - [Model Context Protocol — Architecture Overview](https://modelcontextprotocol.io/docs/learn/architecture) — establishes Host, Client, and Server boundaries and 1:1 session isolation.
-  - [MCP Specification (2025-06-18) — Lifecycle & Capability Negotiation](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle) — normative initialization handshake and version negotiation rules.
-  - [MCP Specification — Server Features](https://modelcontextprotocol.io/specification/2025-06-18/server) & [Client Features](https://modelcontextprotocol.io/specification/2025-06-18/client) — normative contracts for Tools, Resources, Prompts, Roots, Sampling, and Elicitation.
+
+The official Inspector lets you use a server by hand, without a model:
+
+```bash
+npx @modelcontextprotocol/inspector python invoice_server.py
+```
+
+- [MCP specification 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28), its [changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog) and [deprecated features](https://modelcontextprotocol.io/specification/2026-07-28/deprecated).
+- [Architecture guide](https://modelcontextprotocol.io/docs/2026-07-28/learn/architecture).
 
 ---
 
 ## MCP Wire & Transport Internals
 
 ### 1 · In one line
-`🟢 Do this` MCP speaks stateful **JSON-RPC 2.0** (`initialize` → `notifications/initialized` → RPC requests/notifications) over two standard transports: **Stdio** (newline-delimited JSON on child-process pipes where **any non-JSON byte on `stdout` corrupts framing**) and **Streamable HTTP** (a unified HTTP `POST`/`GET` endpoint with optional SSE, `Mcp-Session-Id`, and OAuth 2.1 RFC 9728 discovery).
+
+`🟢 Do this` MCP sends **JSON-RPC 2.0** messages either through a child process's standard input and output (**stdio**) or by **Streamable HTTP**; every request carries its own version and capabilities.
 
 ### 2 · 🌍 Real-world analogy
-> **Stdio transport** is a **dedicated pneumatic tube** on your desk: fast, zero network ports, zero TLS setup, and strictly single-tenant—if someone stuffs a crumpled sticky note (`print("debug")`) into the tube instead of a standard capsule, the receiver jams immediately. **Streamable HTTP** is an **airport customs lane with numbered boarding passes (`Mcp-Session-Id`)**: any authorized traveler over HTTPS can submit a quick form (`POST → 200 application/json`) or open a live loudspeaker update channel (`POST/GET → text/event-stream`), and reconnect cleanly with their ticket stub (`Last-Event-ID`) if Wi-Fi drops.
+
+Stdio is a speaking tube between two rooms: quick and private, but anything you mutter near it goes through. HTTP is a post office counter: anyone may come, so each letter must be complete and the sender must show identification.
 
 ### 3 · The problem it solves
-Early agent protocols coupled message semantics to a single transport—either local-only subprocesses that could not run in serverless cloud environments, or legacy `HTTP+SSE` dual-endpoint designs (`2024-11-05`) that broke enterprise load balancers by requiring a permanently pinned background `GET /sse` connection before sending `POST /messages`.
 
-| Naive / Legacy approach | What it actually cost you in production |
-|---|---|
-| **Legacy Dual-Endpoint `HTTP+SSE`** | Required holding an idle `GET /sse` socket open purely to receive a session POST URL; AWS ALB / Cloudflare idle timeouts dropped connections every 60–100s and prevented stateless horizontal scaling. |
-| **Writing debug logs to `stdout` in Stdio servers** | One `console.log("Loaded config")` or third-party library warning emitted `Loaded config\n` onto `fd 1`, causing the Host's JSON-RPC parser to fail with `SyntaxError: Unexpected token 'L'` and kill the server. |
-| **Returning JSON-RPC `-32603` for domain errors** | Raising raw protocol errors when an SQL query had a typo caused Hosts to treat the *server transport* as broken instead of feeding the SQL error back to the LLM for self-correction. |
+The same messages must work for a tool on a laptop and for a service with a thousand users. Earlier versions made the second case hard. The first HTTP design (2024) needed a connection held open permanently next to the one used for sending. Its replacement used sessions, so a load balancer had to send each user back to the same machine. The current version removes sessions, and any copy of a server can answer any request.
 
 ### 4 · Why it was designed this way (forcing constraint & invariant)
-- **The forcing constraint:** Local IDE tools need sub-millisecond, zero-port, OS-user-scoped execution (`Stdio`), whereas shared enterprise connectors need stateless/resumable cloud load-balancing behind standard OAuth 2.1 gateways (`Streamable HTTP`)—without changing a single line of JSON-RPC application logic.
-- **The invariant:** **1) No operational RPC (`tools/list`, `tools/call`) is legal until the three-step `initialize` → `InitializeResult` → `notifications/initialized` barrier completes; 2) Transport framing carries strictly valid JSON-RPC 2.0 messages (`stdout` in Stdio, HTTP body/SSE `data:` frames in Streamable HTTP); 3) Protocol/schema faults use JSON-RPC `error`, whereas recoverable tool runtime faults return a normal `result` with `isError: true`.**
-- **Why separating protocol errors from `isError: true` works:** When a model passes a missing parameter type, JSON-RPC `-32602` flags a contract mismatch; when the model queries a non-existent branch `feat/typo`, returning `result: { content: [...], isError: true }` enters the tool-result message slot so the model immediately retries with `git branch -a` (see [01 · LLM Inference & Tool-Calling Internals](01-llm-inference-and-tool-calling-internals.md)).
+
+**Statelessness.** A server must not rely on earlier requests. If something has to last, such as a shopping basket or an open browser, the server returns an ID and the model passes it back as an ordinary argument. The server must check on every call that this user may use that ID, because an ID is a name and not a permission.
+
+**Two kinds of failure.** This distinction decides whether an agent can recover:
+
+- **A protocol error** says the request itself was wrong: unknown method, unknown tool, malformed message. It is a JSON-RPC `error`.
+- **A tool error** says the request was understood and the work failed: no such invoice, a date in the wrong format, a service that is down. It is a normal `result` with `isError: true`. The host shows it to the model, which can correct itself.
+
+Bad argument *values* belong in the second group. `"invoice_id must be text such as INV-9042"` is useful to a model. A code such as `-32602` is not.
 
 ### 5 · 🏗️ How it works internally
+
+**JSON-RPC** is a small standard. A *request* has a `method`, `params` and an `id`. A *response* repeats the `id` and has either `result` or `error`. A *notification* has no `id` and never gets a reply.
+
+MCP adds a `_meta` block to every request. This is the part our client hid:
+
+```json
+{
+  "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+  "params": {
+    "name": "get_invoice",
+    "arguments": {"invoice_id": "INV-9042"},
+    "_meta": {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientInfo": {"name": "invoice-agent", "version": "1.0.0"},
+      "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}}
+    }
+  }
+}
+```
+
+The version and capabilities are required; the client's name is recommended. If the server does not support the version, it replies with error `-32022` and a list of those it does, and the client tries again. `_meta` can also carry OpenTelemetry's `traceparent`, so one trace can follow a request through the server.
+
+Results have a `resultType`: `complete`, or `input_required` when the server needs something. That second pattern is called a **multi round-trip request** (MRTR). List results also carry `ttlMs`, how long they may be cached, and `cacheScope`, whether they may be shared between users. Servers should return tools in a fixed order, which helps prompt caching.
+
 ```mermaid
 sequenceDiagram
-    participant C as MCP Client
-    participant S as MCP Server
-    C->>S: POST /mcp initialize id=1 protocolVersion=2025-06-18
-    S-->>C: 200 OK Mcp-Session-Id=9f2a + server capabilities
-    C->>S: POST /mcp notifications/initialized
-    S-->>C: 202 Accepted
-    C->>S: POST /mcp tools/list id=2
-    S-->>C: 200 OK application/json tool definitions
-    C->>S: POST /mcp tools/call id=3 Accept json + event-stream
-    S-->>C: 200 OK text/event-stream progress + final result id=3
+    participant C as Client
+    participant S as Any copy of the server
+    C->>S: tools/call, id 4
+    S-->>C: input_required + question + signed state
+    Note over C: asks the person
+    C->>S: tools/call, id 5, answer + same state
+    S-->>C: complete
 ```
 
-Key wire mechanics every FDE must know cold:
-1. **Stdio Framing Rules**: Messages are UTF-8 JSON objects delimited by `\n` (MUST NOT contain embedded unescaped newlines). `stdin` (`fd 0`) receives Client messages; `stdout` (`fd 1`) emits **exclusively** JSON-RPC messages; `stderr` (`fd 2`) is reserved for structured logs.
-2. **Streamable HTTP Unified Endpoint (`/mcp`)**:
-   - Every Client message is an `HTTP POST` with `Accept: application/json, text/event-stream`.
-   - Quick unary responses return `Content-Type: application/json` immediately (allowing completely stateless serverless deployments!). Long-running calls upgrade the response to `Content-Type: text/event-stream` to stream progress notifications before closing on the matching JSON-RPC `id` response.
-   - Stateful servers issue a cryptographically random `Mcp-Session-Id` header on `InitializeResult`; subsequent requests echo `Mcp-Session-Id`, `MCP-Protocol-Version`, and optional SSE `Last-Event-ID` for stream resumption. `HTTP DELETE /mcp` explicitly terminates the session; `404 Not Found` tells the Client to re-initialize cleanly.
-   - Local HTTP servers **MUST** validate the `Origin` header and **SHOULD** bind strictly to localhost (`127.0.0.1`, never `0.0.0.0`) to prevent **DNS rebinding** attacks from malicious browser tabs.
-3. **OAuth 2.1 + RFC 9728 Protected Resource Metadata**: When an unauthenticated Client hits a remote MCP server, the server returns `401 Unauthorized` with `WWW-Authenticate: Bearer resource_metadata="https://mcp.corp.example/.well-known/oauth-protected-resource"`. The Client fetches that metadata document to discover the Authorization Server, uses PKCE + `resource` indicators (RFC 8707; augmented in `2025-11-25` with **Client ID Metadata Documents / CIMD** as a simpler alternative to Dynamic Client Registration) to prevent token passthrough/confused-deputy attacks, and binds the token strictly to that MCP Server audience.
+**Stdio rules.** One message per line, with no line breaks inside it. The server writes *only* MCP messages to standard output. Logs go to standard error. When its input closes, the server should exit.
+
+**Streamable HTTP rules.** There is one address, for example `/mcp`, and every message is a `POST`.
+
+- The client sends `Accept: application/json, text/event-stream`, and the server chooses: one JSON reply, or a stream of **server-sent events** (SSE, a simple way to send several messages over one HTTP response) with progress first and the result last.
+- The headers `MCP-Protocol-Version` and `Mcp-Method`, plus `Mcp-Name` for `tools/call`, `resources/read` and `prompts/get`, repeat facts from the body, so that a gateway can route or log without reading it. If they disagree with the body, the server must refuse (`-32020`).
+- Closing the stream cancels the request. (On stdio the client sends `notifications/cancelled` instead.) A broken stream cannot be resumed; send a new request. Take care with changes: cancelling does not undo work, and a request whose reply was lost may have succeeded. Look at the current state first, or send an idempotency key as an argument (chapter 02).
+- For news such as "the tool list changed", a client opens one long request, `subscriptions/listen`.
+- The server must check the `Origin` header, and a local server should listen only on `127.0.0.1`. Otherwise a web page in your browser could reach your local server through a trick called **DNS rebinding**, in which a site's name is made to point at your own machine.
+
+**Sign-in for remote servers** uses OAuth 2.1, the framework behind "allow this app to access your account":
+
+1. The client calls without a token. The server answers `401` with the address of a small document (RFC 9728) that names its sign-in service.
+2. The client registers. The preferred way is a **Client ID Metadata Document**: the client's ID is a web address where its details can be read. The older *dynamic client registration* is deprecated.
+3. The user signs in with the browser. **PKCE** protects the returned code from being stolen on the way. The client checks that the reply came from the expected service.
+4. The client requests a token *for this server only* (RFC 8707). The server rejects tokens meant for anyone else.
+
+Stdio servers do not use this. They run as the local user and take credentials from their environment.
+
+**Talking to older servers.** Revisions up to `2025-11-25` began with a handshake: the client sent `initialize`, the server replied, and the client sent `notifications/initialized`. Over HTTP the server could then issue an `Mcp-Session-Id`, and streams could be resumed with `Last-Event-ID`. How a client that supports both finds out depends on the transport:
+
+- *On stdio* it sends `server/discover` first. A proper answer, or a modern error such as `-32022`, means a modern server. Any other error, or no reply in reasonable time, means an older one, and the client falls back to `initialize`.
+- *Over HTTP* it simply tries a modern request. If it gets a `400`, it reads the body: a recognised modern error means retry with another version, and anything else means fall back. A `401` is a request to sign in, not a sign of age.
+
+ An old client cannot talk to a server that supports only the new version. SDKs handle most of this for you.
 
 ### 6 · 💻 Concrete Example
+
 ```python
 # fragment
-# 🔴 Buggy / Naive: Corrupts Stdio framing via print(), answers notifications
-# (violating JSON-RPC 2.0), and crashes transport on domain errors.
+# 🔴 Three faults in five lines
 def broken_stdio_loop(raw_line: str) -> str:
-    print("DEBUG: received message")  # BUG 1: Writes non-JSON text to stdout (fd 1)!
+    print("DEBUG: received message")                              # 1: corrupts standard output
     msg = json.loads(raw_line)
-    # BUG 2: Notifications have no 'id'—replying to them breaks strict JSON-RPC peers!
-    result = run_sql_query(msg["params"]["arguments"]["sql"])  # BUG 3: Uncaught SQL error -> -32603
-    return json.dumps({"jsonrpc": "2.0", "id": msg.get("id"), "result": result})
+    result = run_sql_query(msg["params"]["arguments"]["sql"])     # 2: a failure kills the server
+    return json.dumps({"jsonrpc": "2.0", "id": msg.get("id"), "result": result})   # 3: replies to notifications
 ```
 
+`invoice_server.py` in stage 4 is the repaired counterpart. In real projects, use an official SDK. The first tool then becomes this (Python SDK 2.x, `pip install mcp`):
+
 ```python
-# 🟢 Production-Grade & Complete: Strict JSON-RPC 2.0 Stdio state machine with
-# stderr-only logging, handshake barrier, notification silence, and isError recovery.
-import io
-import json
-import sys
-from typing import Dict, Optional, TextIO
+"""The get_invoice tool again, written with the official Python SDK (pip install mcp)."""
+from mcp.server import MCPServer
 
-PROTOCOL_VERSION = "2025-06-18"
+from invoice_agent import get_invoice as read_invoice
+
+server = MCPServer("invoices")
 
 
-class StdioMcpServer:
-    def __init__(self, log_stream: TextIO = sys.stderr) -> None:
-        self.state = "UNINITIALIZED"  # UNINITIALIZED -> INITIALIZING -> READY
-        self.log_stream = log_stream
-
-    def _log(self, message: str) -> None:
-        # Always write diagnostics to stderr (fd 2), NEVER stdout (fd 1)
-        self.log_stream.write(f"[mcp-server] {message}\n")
-
-    def handle_line(self, raw_line: str) -> Optional[str]:
-        try:
-            request = json.loads(raw_line)
-        except json.JSONDecodeError:
-            return self._error(None, -32700, "Parse error: malformed JSON")
-        if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
-            return self._error(None, -32600, "Invalid Request: expected JSON-RPC 2.0 object")
-
-        method = request.get("method", "")
-        has_id = "id" in request
-        request_id = request.get("id")
-        self._log(f"state={self.state} method={method} id={request_id}")
-
-        # JSON-RPC 2.0 notifications omit 'id' and MUST NOT produce a response frame
-        if not has_id:
-            if method == "notifications/initialized" and self.state == "INITIALIZING":
-                self.state = "READY"
-            return None
-
-        if method == "initialize":
-            if self.state != "UNINITIALIZED":
-                return self._error(request_id, -32600, "Invalid Request: server already initialized")
-            self.state = "INITIALIZING"
-            return self._reply(
-                request_id,
-                {
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "ledger-mcp", "version": "1.0.0"},
-                },
-            )
-
-        if self.state != "READY":
-            # Note: In MCP, -32002 means 'Resource not found' (unlike LSP); use -32600 here!
-            return self._error(request_id, -32600, "Invalid Request: server not initialized")
-
-        if method == "tools/list":
-            return self._reply(
-                request_id,
-                {
-                    "tools": [
-                        {
-                            "name": "lookup_invoice",
-                            "description": "Fetch invoice status by exact invoice_id (e.g. INV-104).",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {"invoice_id": {"type": "string"}},
-                                "required": ["invoice_id"],
-                            },
-                        }
-                    ]
-                },
-            )
-
-        if method == "tools/call":
-            params = request.get("params")
-            if not isinstance(params, dict) or params.get("name") != "lookup_invoice":
-                return self._error(request_id, -32602, "Invalid params: unknown tool")
-            arguments = params.get("arguments")
-            if not isinstance(arguments, dict) or not isinstance(arguments.get("invoice_id"), str):
-                return self._error(request_id, -32602, "Invalid params: 'invoice_id' must be a string")
-            invoice_id = arguments["invoice_id"]
-            if not invoice_id.startswith("INV-"):
-                # Domain error -> normal JSON-RPC result with isError=True so LLM self-corrects!
-                return self._reply(
-                    request_id,
-                    {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": f"Invalid invoice_id '{invoice_id}'. Expected prefix 'INV-' (e.g. INV-104).",
-                            }
-                        ],
-                        "isError": True,
-                    },
-                )
-            return self._reply(
-                request_id,
-                {
-                    "content": [{"type": "text", "text": f"Invoice {invoice_id}: PAID ($4,200.00)"}],
-                    "isError": False,
-                },
-            )
-
-        return self._error(request_id, -32601, f"Method not found: {method}")
-
-    @staticmethod
-    def _reply(request_id: object, result: Dict[str, object]) -> str:
-        return json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result}, separators=(",", ":"))
-
-    @staticmethod
-    def _error(request_id: object, code: int, message: str) -> str:
-        return json.dumps(
-            {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}},
-            separators=(",", ":"),
-        )
+@server.tool()
+def get_invoice(invoice_id: str) -> str:
+    """Read one invoice by its ID, for example INV-9042."""
+    return read_invoice({"invoice_id": invoice_id})
 
 
 if __name__ == "__main__":
-    stderr_capture = io.StringIO()
-    server = StdioMcpServer(log_stream=stderr_capture)
-
-    bad_json = json.loads(server.handle_line("{corrupted") or "{}")
-    assert bad_json["error"]["code"] == -32700
-
-    premature = json.loads(server.handle_line('{"jsonrpc":"2.0","id":0,"method":"tools/list"}') or "{}")
-    assert premature["error"]["code"] == -32600
-
-    init_resp = json.loads(server.handle_line('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}') or "{}")
-    assert init_resp["result"]["protocolVersion"] == PROTOCOL_VERSION
-
-    notif_resp = server.handle_line('{"jsonrpc":"2.0","method":"notifications/initialized"}')
-    assert notif_resp is None and server.state == "READY"
-
-    dup_init = json.loads(server.handle_line('{"jsonrpc":"2.0","id":9,"method":"initialize","params":{}}') or "{}")
-    assert dup_init["error"]["code"] == -32600
-
-    wrong_type = json.loads(
-        server.handle_line(
-            '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lookup_invoice","arguments":{"invoice_id":104}}}'
-        )
-        or "{}"
-    )
-    assert wrong_type["error"]["code"] == -32602
-
-    bad_arg = json.loads(
-        server.handle_line(
-            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lookup_invoice","arguments":{"invoice_id":"104"}}}'
-        )
-        or "{}"
-    )
-    assert bad_arg["result"]["isError"] is True
-
-    good_arg = json.loads(
-        server.handle_line(
-            '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"lookup_invoice","arguments":{"invoice_id":"INV-104"}}}'
-        )
-        or "{}"
-    )
-    assert good_arg["result"]["isError"] is False
-    assert "[mcp-server]" in stderr_capture.getvalue()
+    server.run()
 ```
 
-### 7 · 🔍 Step-by-Step Dry Run / State Trace
-Follow the exact wire frames processed by `StdioMcpServer` above:
+The type hints become the schema, and the docstring becomes the description. The SDK's own client can also talk to our hand-written server; that was tested with version 2.4.1.
 
-| Step | Client Frame (`stdin`) | `self.state` Transition | `stdout` Frame Emitted | `stderr` Side Channel | Protocol Rule Verified |
-|---:|---|---|---|---|---|
-| 0 | `{corrupted` | `UNINITIALIZED → UNINITIALIZED` | `{"id":null,"error":{"code":-32700,...}}` | — | Catches malformed JSON via `-32700 Parse error` |
-| 1 | `{"id":0,"method":"tools/list"}` | `UNINITIALIZED → UNINITIALIZED` | `{"id":0,"error":{"code":-32600,...}}` | Logs `state=UNINITIALIZED` | Rejects pre-handshake calls (`-32600`; `-32002` is MCP Resource not found) |
-| 2 | `{"id":1,"method":"initialize"}` | `UNINITIALIZED → INITIALIZING` | `{"id":1,"result":{"protocolVersion":"2025-06-18",...}}` | Logs `state=UNINITIALIZED` | Negotiates protocol version & capabilities |
-| 3 | `{"method":"notifications/initialized"}` | `INITIALIZING → READY` | **None** (`None` — silent) | Logs `state=INITIALIZING` | Notifications omit `id` and never emit a reply |
-| 4 | `{"id":2,"method":"tools/call",...,104}` | `READY → READY` | `{"id":2,"error":{"code":-32602,...}}` | Logs `state=READY` | Non-string schema violation rejected with `-32602` |
-| 5 | `{"id":3,"method":"tools/call",..."104"}` | `READY → READY` | `{"id":3,"result":{"isError":true,...}}` | Logs `state=READY` | Domain validation hint returned to LLM, not `-32603` |
-| 6 | `{"id":4,"method":"tools/call",..."INV-104"}` | `READY → READY` | `{"id":4,"result":{"isError":false,...}}` | Logs `state=READY` | LLM self-corrects format and completes call |
+### 7 · 🔍 Step-by-Step Dry Run / State Trace
+
+These are real replies from `invoice_server.py` to deliberately bad messages:
+
+| Sent | Reply | Why |
+|---|---|---|
+| `{bad` | error `-32700` | Not JSON |
+| An old `initialize` without `_meta` | error `-32602`, naming the supported version | Required fields are missing; the text helps an old client's user |
+| Version `2025-11-25` | error `-32022` with the supported list | The client can retry with another version |
+| Tool `drop` | error `-32602` "Unknown tool" | A protocol error: no such tool |
+| `invoice_id: 9042` (a number), or an extra field | result with `isError: true` | The model can fix it |
+| `arguments` that is a list | error `-32602` | The message itself is malformed; the server keeps running |
+| `requeue_invoice`, client without *form* elicitation | error `-32021` | The server may not ask a question that the client cannot show |
+| An altered `requestState` | result with `isError: true` | The signature does not match |
+| A notification | nothing | Notifications never get replies |
+
+The signed state also contains the invoice ID and an expiry time, so an approval for one invoice cannot be used for another, or next week. For a server with several users, put the user's identity in it too. A signature does not stop the *same* approval being sent twice within five minutes; if that matters, record used approvals on the server.
 
 ### 8 · ⚠️ Caveats & production gotchas
-- **Third-party SDK stdout pollution in Stdio:** Libraries like `dotenv`, CLI progress bars (`tqdm`), or JVM/Node startup banners often print to `stdout` on import. Redirect `sys.stdout` to `sys.stderr` during startup imports or configure logging handlers explicitly to `stderr` before importing dependencies.
-- **Token Passthrough Anti-Pattern (Confused Deputy):** An MCP Server MUST NEVER accept a broad upstream token minted for another audience and blindly forward it to downstream APIs without Audience (`aud` / RFC 8707 `resource`) validation—otherwise a rogue client can trick the MCP server into abusing its own ambient privileges (detailed further in [10 · Security, Guardrails & Enterprise Governance](10-security-guardrails-and-enterprise-governance.md)).
-- **Orphaned Stdio zombie processes:** If an IDE host crashes without closing `stdin` (`EOF`) or sending `SIGTERM`, poorly written Stdio servers spin indefinitely. Always exit cleanly when `sys.stdin.readline()` returns `""` (`EOF`).
+
+- **A stray `print` breaks a stdio server.** So can a library that prints a banner, or a progress bar. Send logging to standard error before importing anything noisy.
+- **Do not pass a user's token on to another service.** If your server accepts any token and forwards it, an attacker can borrow your server's position to reach things they should not. This is the **confused deputy** problem. Accept only tokens issued for your server, and obtain a separate one for the next service.
+- **Exit when input closes.** Otherwise a crashed editor leaves servers running in the background.
+- **Turn off proxy buffering for streams**, with the header `X-Accel-Buffering: no`, or progress messages arrive all at once at the end.
+- **Do not mark secrets for headers.** A schema can ask for an argument to be copied into an HTTP header (`x-mcp-header`), where gateways and logs can see it.
 
 ### 9 · 🧠 Misconceptions
-| Myth | Reality |
-|---|---|
-| *"MCP requires Server-Sent Events (SSE) for every remote server."* | Under **Streamable HTTP** (`2025-03-26+`), SSE is completely **optional**. A remote MCP server can return standard `application/json` on `POST /mcp` and run statelessly on AWS Lambda or Cloudflare Workers. |
-| *"Stdio MCP is insecure because it has no OAuth 2.1."* | Stdio inherits local OS process credentials and pipe isolation from the parent Host process; OAuth 2.1 is specifically designed for **HTTP-transport** cross-network boundaries. |
-| *"JSON-RPC batching guarantees parallel tool execution."* | MCP **`2025-06-18` explicitly removed JSON-RPC batching** (which had been introduced briefly in `2025-03-26`); concurrent requests are sent as independent JSON-RPC messages over the session, and `2025-11-25` introduced explicit async `Tasks` for long-running work. |
+
+**"Remote MCP needs server-sent events."** A server may answer every request with plain JSON.
+
+**"Stdio is insecure because it has no OAuth."** It relies on the operating system's user account. The real risk is different: a local server runs with *all* your permissions, so installing one deserves the same care as installing any program.
+
+**"Sending several requests in one array runs them in parallel."** Batches were removed in `2025-06-18`. Send separate requests; for long work, use the Tasks extension.
 
 ### 10 · ✅/❌ Pros, cons & when to use / avoid
-- **✅ Use `Stdio` when:** Shipping developer tools that need fast local file/git/CLI access on a single user's machine with zero port binding or cloud infrastructure.
-- **✅ Use `Streamable HTTP` when:** Deploying centralized enterprise connectors (Snowflake, Jira, PagerDuty) behind corporate SSO, audit logging, and zero-local-install policies.
-- **🚫 Avoid `Stdio` when:** Non-technical end users would have to install Python/`uv`/Node.js locally just to run a chat connector.
-- **⚖️ What you pay:** With `Stdio`, local runtime distribution headaches (`npx`/`uvx` version drift); with `Streamable HTTP`, OAuth 2.1 DCR/CIMD setup, session sticky routing (if stateful), and proxy timeout tuning.
 
-| Requirement | Choose `Stdio` | Choose `Streamable HTTP` |
+| Situation | stdio | Streamable HTTP |
 |---|---|---|
-| Reads uncommitted local workspace files | ✅ Native local filesystem access | ❌ Cannot see laptop disk |
-| Multi-tenant SaaS connector with centralized audit logs | ❌ Runs unmanaged on user laptops | ✅ Single hardened gateway + OAuth 2.1 |
-| Zero-ops deployment behind serverless API Gateway | ❌ Needs persistent OS process | ✅ Stateless `POST /mcp → application/json` |
+| Reads files on the user's machine | Yes | No |
+| Shared by many users, central logging | No | Yes |
+| Users who cannot install Python or Node | No | Yes |
+| Runs on serverless platforms | No | Yes |
 
 ### 11 · 🔍 How to observe it & 📚 Primary references
-- **Verify it yourself:** Pipe raw newline-delimited frames directly into a local server while splitting `stdout` and `stderr` to confirm zero `stdout` corruption:
-  ```bash
-  printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n' \
-    | python my_server.py 1>rpc_stdout.jsonl 2>server_stderr.log
-  ```
-- **Primary references:**
-  - [MCP Specification (2025-06-18) — Transports (`stdio` & Streamable HTTP)](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) — defines newline framing, unified HTTP `POST`/`GET`, `Mcp-Session-Id`, and `Origin` checks.
-  - [MCP Authorization Specification & RFC 9728](https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization) — OAuth 2.1 + Protected Resource Metadata ([RFC 9728](https://datatracker.ietf.org/doc/html/rfc9728)).
-  - [JSON-RPC 2.0 Specification](https://www.jsonrpc.org/specification) — request, notification (`id` omitted), and error code semantics.
+
+Send one message by hand and keep the two outputs apart. On macOS or Linux:
+
+```bash
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
+  | python invoice_server.py 1>out.jsonl 2>log.txt
+```
+
+`out.jsonl` should contain exactly one line of JSON, and `log.txt` the text `invoice server ready`.
+
+- [Transports: stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio) and [Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http).
+- [Versions and compatibility](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning), [multi round-trip requests](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr) and [authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization).
+- [JSON-RPC 2.0](https://www.jsonrpc.org/specification) and [RFC 9728](https://datatracker.ietf.org/doc/html/rfc9728).
+
+The connection now works. Whether the agent does well depends on what you send through it.
 
 ---
 
 ## Agent-Ergonomic Tool Design & Progressive Disclosure
 
 ### 1 · In one line
-`🟢 Do this` Replace chatty 1:1 REST wrappers with **coarse, poka-yoke ACI tools**, and eliminate upfront schema bloat (`30,000+` wasted prefix tokens) using **Dynamic Tool Search**, **Code Mode**, and **3-tier `SKILL.md` progressive disclosure**.
+
+`🟢 Do this` Offer a few tools shaped like the user's tasks, make mistakes hard to commit, and load descriptions and instructions only when needed.
 
 ### 2 · 🌍 Real-world analogy
-> Giving an agent 85 granular REST-mirror tools (`get_user_id`, `get_org_id`, `list_team_ids`, `get_project_by_team_id`...) is like forcing a **blindfolded chef** to memorize every individual screw part number in a warehouse catalog before boiling pasta. **Poka-yoke ACI design** hands the chef a labeled pasta pot with safety handles that only attach one way; **Code Mode** lets the chef write one 6-line recipe script that executes inside the kitchen without shouting across the pass after every stir; and **`SKILL.md` progressive disclosure** keeps a 1-line index of cuisines on the wall, opening the 10-page pastry binder *only* when someone orders croissants.
+
+Give a new colleague one form called "report a problem" and they will manage on the first day. Give them a login to 85 database screens and they will not. The model is always on its first day.
 
 ### 3 · The problem it solves
-Teams routinely run an OpenAPI-to-MCP generator over their internal Swagger specs, mount 5 servers totaling `100+` tools, and wonder why latency triples while accuracy collapses.
 
-| Naive / Legacy approach | What it actually cost you in production |
-|---|---|
-| **Mounting 80+ auto-generated REST tools eagerly** | At `~420 tokens` per JSON Schema + description, `80` tools burn **`33,600` input tokens** before the user types a word—and overlapping tool names (`list_issues` vs. `search_tickets` vs. `get_project_items`) confuse tool selection. |
-| **Chatty multi-hop ID resolution in the LLM loop** | Resolving `email → user_uuid → team_uuid → active_incidents` takes `4` sequential LLM inference turns, copying massive intermediate JSON arrays into permanent conversation history at every step. |
-| **Dumping procedural playbooks into `CLAUDE.md` / system prompt** | Putting 12 full runbooks (`25,000 tokens`) in the static prompt dilutes instruction-following across unrelated tasks and wastes context window capacity. |
+A tempting shortcut is to generate one tool for each endpoint of an existing REST API. Three things follow.
+
+**Cost.** At a typical 420 tokens per description, 80 tools take 33,600 tokens in every request, before the user has said anything. Anthropic reports that a common set of five servers uses about 55,000.
+
+**Confusion.** `list_issues`, `search_tickets` and `get_project_items` sound alike, and the model picks wrongly.
+
+**Long chains.** To find a customer's open incidents, the model must turn an email into a user ID, that into a team ID, and that into incidents. That is three or four round trips, and every intermediate result stays in the conversation.
 
 ### 4 · Why it was designed this way (forcing constraint & invariant)
-- **The forcing constraint:** Transformer attention over long tool catalogs degrades as semantically similar schemas accumulate, while every intermediate `tool_result` appended to `messages[]` is **re-read and billed on every subsequent turn** of the agent loop (`O(turns²)` cumulative token read when uncached or post-mutation).
-- **The invariant:** **Only capability *routing metadata* belongs unconditionally in the base prompt; full JSON Schemas, reference manuals, and intermediate loop state must be hydrated on demand or executed outside the LLM context window.**
-- **Why Code Mode & Skills preserve this invariant:**
-  1. **Poka-yoke ACI**: Consolidating N+1 lookup chains into intent-aligned tools (`find_customer_open_incidents(customer_email, max_results=10, response_format="concise")`) accepts human-meaningful identifiers, caps payload size, and returns actionable recovery instructions on error.
-  2. **Dynamic Tool Search (`defer_loading: true`)**: Keeps only a `search_tools` meta-tool in context; matching 3 tools hydrates `~1,260` tokens instead of `33,600` (reported by Anthropic Engineering to cut tool-context overhead by `>85%` while improving Opus/Sonnet tool accuracy on large libraries).
-  3. **Code Mode (Cloudflare V8 Isolates / Anthropic Containerized Programmatic Tool Calling)**: Compiles MCP tool schemas into typed SDK bindings—TypeScript executed in **Cloudflare Worker V8 isolates**, or Python executed in **Anthropic's sandboxed code-execution container**; the LLM writes **one short script** (`for` loops, joins, filters) that returns *only the final 10-line summary* to `messages[]`!
-  4. **Agent Skills (`SKILL.md` 3-Tier Loading)**:
-     - **Tier 1 (Catalog — always loaded)**: `~50–100 tokens` per skill (`name` + trigger `description` from YAML frontmatter).
-     - **Tier 2 (Playbook — loaded on match)**: Full `SKILL.md` instructions (< 500 lines) read into context only when invoked.
-     - **Tier 3 (Assets & Scripts — zero-code-token execution)**: `references/*.md` read selectively and `scripts/validate.py` executed via shell so only `stdout` enters context!
+
+A tool's description is prompt text, and its result becomes prompt text too. So the rule from chapter 03 applies: **keep only what is needed to *choose* in the permanent context, and load the rest on demand or process it outside.** There are four ways to do that.
+
+**Better tools.** Design around the job. `find_open_incidents(customer_email, max_results=10)` replaces the whole chain, accepts something a person would know, and limits its own output. Make wrong use difficult, an idea manufacturing calls **poka-yoke**: use a list of allowed values instead of free text, clear parameter names, and errors that say what to do next. An option such as `response_format: "concise" | "detailed"` lets the model ask for more only when it needs to. This is called designing the **agent-computer interface** (ACI), a term chapter 06 returns to.
+
+**Tool search.** Keep a small search tool in the prompt and load full descriptions when they match. Anthropic's version marks tools `defer_loading: true` and says it typically cuts description tokens by over 85%. In its own tests, published in November 2025, choosing from a large library improved from 49% to 74% on Opus 4 and from 79.5% to 88.1% on Opus 4.5.
+
+**Code Mode.** Let the model write a short program that calls the tools, as in chapter 01's code as action. Cloudflare turns MCP tools into a TypeScript API and runs the program in an isolated JavaScript environment. Anthropic's programmatic tool calling does it with Python in a container, and reported 37% fewer tokens on complex research tasks. Only the final result enters the conversation.
+
+**Skills.** A **skill** is a folder with a `SKILL.md` file: a name, a description of when to use it, and instructions. It loads in three stages:
+
+1. *Always:* name and description, some 50 to 100 tokens per skill.
+2. *When the task matches:* the full instructions, best kept under about 500 lines.
+3. *When the instructions say so:* reference files, and scripts that are *run*, so that only their output enters the context.
+
+A small one looks like this:
+
+```markdown
+---
+name: invoice-triage
+description: Diagnose failed invoices and decide whether a re-queue is safe. Use when an invoice has status FAILED.
+---
+1. Read the invoice. Note its error code.
+2. Look the code up in references/error-codes.md.
+3. If the code is marked "temporary", ask for approval and re-queue once.
+4. Run scripts/check_totals.py before reporting success.
+```
+
+An MCP server gives the agent *abilities*. A skill gives it *know-how*.
 
 ### 5 · 🏗️ How it works internally
+
 ```mermaid
 flowchart TD
-    U["User Task Arrives"] --> T1["Tier 1 Base Context (~1.5K tok)<br/>Core Tools + Skill YAML Catalog + search_tools"]
-    T1 --> DEC{"Which execution path?"}
-    DEC -->|"Domain workflow matched"| SK["Tier 2: Load SKILL.md Playbook<br/>Tier 3: Run scripts/*.py in Shell"]
-    DEC -->|"External connector needed"| TS["Dynamic Tool Search<br/>Hydrate 3 of 80 MCP Schemas"]
-    DEC -->|"Multi-step API join/loop"| CM["Code Mode Sandbox<br/>LLM writes typed TS/Py script"]
-    SK --> OUT["Compact Summary Enters messages Array"]
+    U["Task arrives"] --> BASE["Always in context: core tools,<br/>skill names, a search tool"]
+    BASE --> DEC{"What is needed?"}
+    DEC -->|"a known procedure"| SK["Load that SKILL.md,<br/>run its scripts"]
+    DEC -->|"a rarely used tool"| TS["Search, then load<br/>a few descriptions"]
+    DEC -->|"many calls, one answer"| CM["Write a program,<br/>run it in a sandbox"]
+    SK --> OUT["Short result in the conversation"]
     TS --> OUT
     CM --> OUT
 ```
 
 #### Architectural Decision Matrix: MCP Server vs. CLI Tool vs. `SKILL.md` vs. Direct SDK
-This is one of the highest-leverage architectural decisions an FDE makes in client engagements:
 
-| Dimension | **MCP Server** | **CLI Tool (`gh`, `kubectl`, `jq`)** | **Agent Skill (`SKILL.md` + `scripts/`)** | **Direct SDK Code (Workflow)** |
+| | MCP server | Command-line tool (`gh`, `kubectl`) | Skill | Your own code |
 |---|---|---|---|---|
-| **Primary strength** | Cross-host reuse, remote OAuth 2.1 tenancy, structured UI consent & elicitation | Zero context-schema cost (frontier models already know `git`/`gh`/`kubectl` flags + `--help`), UNIX pipe composability (`\| jq`) | Teaches domain workflows, organizational rules, & deterministic helper scripts via progressive disclosure | Deterministic latency (`<50 ms`), strict transactions, compile-time type safety, zero LLM tax |
-| **Token cost at idle** | **High** (`~300–500 tok/tool`) unless gated behind `defer_loading` / Tool Search | **Near zero** (uses existing `bash` tool already in coding harnesses) | **Tiny** (`~60 tok/skill` YAML frontmatter until triggered) | **Zero** (runs outside LLM context entirely) |
-| **Auth & isolation** | Per-user OAuth 2.1 tokens on remote HTTP gateway; no shell needed | Relies on local credential helpers / `env` or sandbox egress proxy | Inherits host tools (MCP + CLI); bundles scripts, not network auth | Backend service IAM / workload identity |
-| **Choose this when...** | Non-shell hosts (web chat, mobile, enterprise SaaS) or multi-tenant governance must share governed tools | Agent already runs in a sandboxed coding harness and a mature, scriptable CLI exists | Codifying *how* your team runs migrations, PR reviews, incident triage, or doc audits | Control flow is known ahead of time (see [02 · Workflows vs. Agents & Orchestration Patterns](02-workflows-vs-agents-and-orchestration-patterns.md)) |
+| Best at | Sharing a system between applications, with sign-in | Work in a harness that already has a shell | Teaching your team's way of doing something | Fixed steps |
+| Tokens when idle | A few hundred per tool, unless loaded on demand | None beyond the shell tool | 50 to 100 | None |
+| Permissions | Per user, through OAuth | Whatever the shell's login allows | Those of the tools it uses | Your service's own |
+| Choose when | Users have no shell, or access must be governed centrally | A mature command exists that models already know | The knowledge is *how*, not *access* | You know the steps in advance ([02](02-workflows-vs-agents-and-orchestration-patterns.md)) |
+
+They combine well: a skill that explains your release checklist and uses `gh` to carry it out.
 
 ### 6 · 💻 Concrete Example
+
 ```python
 # fragment
-# 🔴 Buggy / Naive: Eagerly injects 80+ raw CRUD schemas into every prompt, forces
-# UUID guesswork, and dumps unbounded 50,000-token rows into conversation history.
+# 🔴 Eighty large descriptions in every request
 RAW_OPENAPI_TOOLS = [
     {"name": f"rest_endpoint_{idx}", "schema": {"type": "object", "description": "x" * 1500}}
     for idx in range(80)
-]  # Burns >30,000 tokens on Turn 1 before doing any useful work!
+]
 ```
 
+This registry keeps a one-line entry per tool and loads full descriptions after a search. It also shows a result limiter that tells the model how to get the next page. The token counts are assumptions for the example: 420 per full description and 18 per one-line entry.
+
 ```python
-# 🟢 Production-Grade & Complete: Progressive Tool Registry with deferred schema
+# 🟢 Complete example: Progressive Tool Registry with deferred schema
 # hydration (search_tools) + poka-yoke bounded output formatting.
 from dataclasses import dataclass
 from typing import Dict, List
@@ -666,115 +883,175 @@ if __name__ == "__main__":
 ```
 
 ### 7 · 🔍 Step-by-Step Dry Run / State Trace
-Compare eager mounting vs. `ProgressiveToolRegistry` (`🟡 Approximate` `~18 tok/tool` compact index, `420 tok/schema` full definition) across an 80-tool suite:
 
-| Step | Event | Eager Tool Mounting | Progressive Disclosure (`ProgressiveToolRegistry`) | Token Delta & Invariant Preserved |
-|---:|---|---:|---:|---|
-| 0 | Session initialized (`80` registered tools) | `80 × 420 = 33,600 tok` | `180 + (80 × 18) = 1,620 tok` | **`-95.2%`** idle prefix cost on non-tool turns |
-| 1 | User asks *"Triage active PagerDuty crash incident"* | `33,600 tok` (model scans all 80 schemas) | Model calls `search_tools("pagerduty incident crash")` | Matches exact `3` incident/crash schemas |
-| 2 | Hydrate top-3 matching schemas | `33,600 tok` | `1,620 + (3 × 420) = 2,880 tok` | **`-91.4%`** tool-prefix footprint (`30,720 tok` saved!) |
-| 3 | Tool returns `5` matching log rows (`max_rows=3`) | Unbounded dump risks context overflow | Emits `3` rows + explicit `cursor='3'` instruction | Prevents accidental `messages[]` context blowout |
+| Moment | All tools loaded | With search |
+|---|---:|---:|
+| Start of the conversation | 80 × 420 = 33,600 | 180 + 80 × 18 = 1,620 |
+| After finding three incident tools | 33,600 | 1,620 + 3 × 420 = 2,880 |
+
+That is 91% less, for one extra step. The result limiter returns three rows and then `2 rows omitted; ... pass cursor='3'`, so the model knows there is more.
 
 ### 8 · ⚠️ Caveats & production gotchas
-- **Breaking prompt KV-cache by mutating the system prefix mid-session:** If dynamically hydrated tool definitions are inserted into the *top* of `system` or `tools[]` on Turn 4, you invalidate the cached KV prefix of Turns 1–3! Either append discovered tool definitions in later tool-result messages or rely on native provider `defer_loading` support that preserves prefix cache keys.
-- **Over-consolidating mega-tools with 25 optional parameters:** Poka-yoke consolidation means grouping *one cohesive job* (`triage_incident`), not creating a single `god_tool(service, action, payload_json_string)` whose untyped JSON-in-JSON string defeats constrained decoding.
-- **Stuffing `SKILL.md` with encyclopedia chapters:** Keep `SKILL.md` under `~500` lines of crisp workflow rules and move heavy tables or templates into `references/` files loaded only when needed.
+
+- **Loading a tool must not rewrite the start of the prompt.** If your own code inserts new descriptions into the tool list in the middle of a conversation, all cached work is lost. Provider features append them later instead.
+- **Do not go to the other extreme.** One tool with `action` and `payload_json` hides everything from the schema, and the model gets no help. Group things that belong to one job.
+- **A skill nobody finds is useless.** The description decides. Say *when* to use it, with the words users actually say.
+- **Skills and servers from strangers are code and instructions from strangers.** Read them first (chapter 10).
 
 ### 9 · 🧠 Misconceptions
-| Myth | Reality |
-|---|---|
-| *"MCP makes CLI tools (`gh`, `kubectl`) and `SKILL.md` obsolete."* | They are **complementary layers**: in coding agents with bash sandboxes, `gh pr view --json` is often faster and more token-efficient than a GitHub MCP server, while `SKILL.md` teaches the agent *your team's PR checklist* on top of either tool. |
-| *"Better tool descriptions mean longer tool descriptions."* | Verbose 800-word descriptions across 40 tools bloat attention; crisp **parameter examples**, **strict enums**, and **actionable error messages** (`isError: true` hints) outperform walls of prose. |
-| *"Code Mode is either a free RCE hole or a magic prompt-injection shield."* | Neither extreme is true: Code Mode runs inside a **memory-capped V8 isolate (Cloudflare) or code container (Anthropic)** whose *only* outbound capabilities are the session's authorized MCP stubs (shrinking OS/network blast radius), **but prompt-injected code can still invoke those authorized stubs with attacker-chosen arguments**—so per-tool auth scopes and human consent on mutating bindings remain mandatory! |
+
+**"MCP replaces command-line tools and skills."** In a coding harness, `gh pr view --json` can be simpler and lighter than a server. Each has its place in the table above.
+
+**"Longer descriptions are better descriptions."** Two sentences, an example value and a helpful error usually beat a page.
+
+**"Code Mode stops prompt injection."** The sandbox limits what the program can reach. An injected instruction can still call the *permitted* functions with harmful arguments, so those need their own checks and approvals.
 
 ### 10 · ✅/❌ Pros, cons & when to use / avoid
-- **✅ Use Poka-yoke ACI + `SKILL.md` + Tool Search when:** Your tool catalog exceeds **`15–20` tools**, tools share overlapping verbs, or multi-step data transformations pollute conversation history.
-- **🚫 Avoid Dynamic Tool Search when:** Your agent only has `4–8` core tools—eagerly mounting 6 well-crafted tools (`~2,000` cacheable prefix tokens) saves an extra search round-trip turn!
-- **⚖️ What you pay:** `1` extra discovery step on the first turn a deferred tool or `SKILL.md` is loaded, plus maintaining concise trigger keywords/descriptions so discovery never misses.
+
+With fewer than about ten clear tools, load them all; searching would only add a step. Beyond 15 or 20, or about 8,000 tokens of descriptions, consider tool search. Use Code Mode when three or more calls feed one answer and the model does not need to see the middle.
 
 ### 11 · 🔍 How to observe it & 📚 Primary references
-- **Verify it yourself:** Measure the exact token footprint of your `tools[]` payload before shipping any MCP connector:
-  ```bash
-  npx @modelcontextprotocol/inspector --cli python my_server.py --method tools/list | wc -c
-  # Divide byte count by ~4 for rough token baseline; trigger Tool Search / consolidation above ~8,000 tokens!
-  ```
-- **Primary references:**
-  - [Anthropic Engineering — Writing effective tools for agents — with agents](https://www.anthropic.com/engineering/writing-tools-for-agents) — poka-yoke tool consolidation, semantic identifiers, `response_format` enums, and actionable error messages.
-  - [Anthropic Engineering — Advanced tool use (`Tool Search Tool` & `Programmatic Tool Calling`)](https://www.anthropic.com/engineering/advanced-tool-use) — `defer_loading` architecture and context-window savings benchmarks.
-  - [Cloudflare Blog — Code Mode: the better way to use MCP](https://blog.cloudflare.com/code-mode/) — compiling MCP schemas into typed TypeScript APIs executed inside isolated Workers.
-  - [Agent Skills Open Specification (`SKILL.md`)](https://agentskills.io/specification) — 3-tier progressive disclosure format (`YAML frontmatter → SKILL.md → scripts/ & references/`).
+
+Measure your descriptions before shipping (macOS or Linux):
+
+```bash
+npx @modelcontextprotocol/inspector --cli python invoice_server.py --method tools/list | wc -c
+```
+
+Divide the number of characters by four for a rough token count. In production, record which tools are offered, which are called and which calls fail. A tool that is never called is a cost. A tool that often fails usually has a poor description or a poor error message.
+
+- Anthropic, [*Writing effective tools for agents*](https://www.anthropic.com/engineering/writing-tools-for-agents) and [*Advanced tool use*](https://www.anthropic.com/engineering/advanced-tool-use).
+- Cloudflare, [*Code Mode*](https://blog.cloudflare.com/code-mode/).
+- [Agent Skills specification](https://agentskills.io/specification).
+
+---
+
+## Precise definitions
+
+| Term | Meaning |
+|---|---|
+| **MCP host** | The AI application: owns the loop, the model access and user consent |
+| **MCP client** | The part of the host that talks to exactly one server |
+| **MCP server** | A program offering tools, resources or prompts |
+| **Tool / resource / prompt** | Chosen by the model / the application / the user |
+| **Elicitation** | A server's request for input from the user, passed through the client |
+| **Sampling, roots** | Deprecated: a server's request for a model completion, or for the user's folders |
+| **MRTR** | Multi round-trip request: "input required", then the same call again with answers |
+| **`server/discover`** | Returns supported versions, capabilities and identity |
+| **Tool annotations** | A server's unverified hints about what a tool does |
+| **Progressive disclosure** | Showing a short description first and details only when needed |
+| **Confused deputy** | A trusted service tricked into using its power for someone else |
 
 ---
 
 ## 🧩 Design patterns in play
 
-Tags: ✅ canonical · 🟡 approximate · 🔴 commonly claimed but incorrect.
-
-```mermaid
-flowchart LR
-    HOST["MCP Host"] -->|"Adapter (N+M)"| CLIENT["1:1 MCP Client"]
-    CLIENT -->|"JSON-RPC Mediator"| SERVER["MCP Server"]
-    HOST -->|"Virtual Proxy (defer_loading)"| CATALOG["SKILL.md / Tool Search"]
-```
-
-| Component | Pattern | Why it qualifies | Participants & wiring |
-|---|---|---|---|
-| **MCP Client ↔ Server Schema Boundary** | ✅ **Adapter** | Translates heterogeneous backend APIs (SQL, GraphQL, gRPC, POSIX files) into one uniform JSON-RPC 2.0 `tools/call` and `resources/read` contract (`N × M → N + M`). | **Target interface** = MCP JSON-RPC spec; **Adapter** = MCP Server handler; **Adaptee** = Snowflake / Jira / Git backend; **Client** = Host's 1:1 `McpClient`. |
-| **`SKILL.md` & `defer_loading` Tool Search** | ✅ **Virtual Proxy (Lazy Loading)** | Keeps lightweight metadata surrogates in the base prompt and materializes expensive schemas or Markdown instructions only when accessed. | **Subject** = full `SKILL.md` or 500-token `inputSchema`; **Proxy** = 60-token frontmatter / tool catalog entry; **Client** = LLM loop. |
-| **Host `Sampling` & `Elicitation` Router** | ✅ **Mediator** | Prevents `M` servers from holding LLM keys or talking directly to UI widgets or sibling servers; all cross-cutting interactions route through the Host coordinator. | **Mediator** = MCP Host consent & model router; **Colleagues** = isolated MCP Servers requesting `sampling/createMessage` or `elicitation/create`. |
-| **Cloudflare Code Mode / Programmatic Calling** | 🟡 **Interpreter / Remote Facade** | Collapses chatty fine-grained RPC round-trips into one coarse script shipped to a sandboxed execution boundary. | **Script** = LLM-generated TypeScript/Python block; **Sandbox Worker** = execution engine; **Typed MCP bindings** = local stubs forwarding authorized calls. |
-| **MCP Server as "Microservice Mesh"** | 🔴 **Not** a service-to-service mesh | MCP is an **agent-context protocol**, not a high-throughput east-west RPC bus like gRPC/Envoy; Servers do not discover or call peer Servers directly. | East-west backend workflows belong in deterministic service code (see [02 · Workflows vs. Agents & Orchestration Patterns](02-workflows-vs-agents-and-orchestration-patterns.md)). |
+- **A server is an Adapter.** ✅ It gives a database, an API or a file system one common interface.
+- **The host is a Mediator.** ✅ Servers never talk to each other or to the user directly.
+- **Skills and tool search are Virtual Proxies.** ✅ A small stand-in is loaded first, the full thing on demand.
+- **Code Mode is a remote facade.** 🟡 One coarse request replaces many small ones.
+- **MCP is not a service mesh.** 🔴 It connects AI applications to capabilities. Traffic between your own services belongs in ordinary service calls.
 
 ---
 
 ## 🎤 Senior-level & FDE interview questions
 
-1. **A client auto-generated 110 MCP tools from their internal OpenAPI spec. Tool accuracy dropped to 58% and P95 latency doubled. How do you fix it in one week?**
-   First, measure `tools/list` token bloat (~45K+ tokens). Group operations by **user/agent job-to-be-done** rather than REST table endpoints—collapsing multi-step UUID lookup chains into `10–15` coarse, intent-oriented tools that accept human-readable keys (`email`, `repo_slug`) and offer a `response_format: "concise" | "detailed"` enum. For remaining long-tail administrative tools, enable **Dynamic Tool Search (`defer_loading`)** so schemas load on demand rather than polluting every turn.
+1. **A client generated 110 MCP tools from an API description. The agent chooses wrongly and is slow. What do you do in one week?**
 
-2. **Why did adding a single `logging.basicConfig()` or `print()` in a Python local MCP server break Claude Code / Cursor immediately?**
-   `Stdio` transport uses `stdout` (`fd 1`) as the raw framing wire for newline-delimited JSON-RPC 2.0 messages. Any non-JSON text written to `stdout` corrupts message framing and causes the Client's JSON parser to abort the session. Configure `logging.basicConfig(stream=sys.stderr)` and ensure startup imports never write to `stdout`.
+   <details><summary>Answer</summary>
 
-3. **Contrast `Tools`, `Resources`, and `Prompts` in MCP. Why not model all three as `Tools`?**
-   The split encodes **who holds execution authority**: `Prompts` are **user-triggered** templates (slash commands), `Resources` are **application-managed** read-only URI context attached deterministically without an extra model round-trip, and `Tools` are **model-invoked** functions that may perform mutations and require Host consent gates. Modeling everything as `Tools` wastes inference turns fetching static context and blurs security boundaries between passive reading and active side effects.
+   Measure first: tokens of descriptions, which tools are used, where choices go wrong. Then list the ten or so jobs users really do, and build one tool for each, accepting names people know (an email, a repository) and limiting output. Put the remaining tools behind tool search. Improve error messages so that the model can recover. Compare on a fixed set of tasks before and after.
 
-4. **Why did MCP replace the `2024-11-05` `HTTP+SSE` transport with `Streamable HTTP`, and how does session state work now?**
-   Legacy `HTTP+SSE` required two separate endpoints—a permanently open `GET /sse` stream just to obtain a session `POST` endpoint—which broke serverless runtimes and timed out behind enterprise L7 load balancers. `Streamable HTTP` unifies communication onto a single `/mcp` endpoint: every request is an `HTTP POST` that can return immediate `application/json` (enabling pure stateless serverless servers) or upgrade to `text/event-stream` when streaming progress, using `Mcp-Session-Id` for optional stateful affinity and `Last-Event-ID` for stream resumption.
+   </details>
 
-5. **When should a domain error return JSON-RPC `error: { code: -32602 }` vs. `result: { content: [...], isError: true }`?**
-   Use JSON-RPC protocol `error` codes (`-32700` parse error, `-32600` invalid/pre-init request, `-32601` unknown method, `-32602` structural parameter mismatch, or MCP-reserved `-32002` when a `resources/read` URI does not exist) for **protocol/contract faults**. Use `result` with `isError: true` and an actionable remediation message for **recoverable tool execution/domain failures** (invalid SQL column, 404 branch name, rate limit) so the Host injects the error text into `tool_result` and lets the LLM self-correct on the next turn.
+2. **Why did one `print()` break a local MCP server?**
 
-6. **When would you recommend building a CLI + `SKILL.md` instead of an MCP Server?**
-   When the target agent already operates inside a coding harness with a secure bash sandbox (Claude Code, GitHub Copilot CLI, Codex CLI) and interacts with developer infrastructure (`git`, `gh`, `kubectl`, `terraform`). Frontier models already have deep pretraining priors on standard CLIs, zero tool-schema tokens are spent at idle, UNIX pipes (`| jq`) filter output outside context, and a 150-line `SKILL.md` teaches org-specific conventions in minutes without deploying or patching a server. Build an **MCP Server** when non-shell hosts (web chat, Slack, mobile) or multi-tenant OAuth 2.1 governance need the capability.
+   <details><summary>Answer</summary>
 
-7. **Explain Cloudflare's "Code Mode" / Anthropic's "Programmatic Tool Calling." Which mathematical bottleneck of standard tool loops does it eliminate?**
-   In standard tool calling, fetching 200 tickets, checking deployment status for each, and filtering to P1s requires dozens of sequential LLM turns and appends every raw JSON response into `messages[]`. Code Mode compiles MCP schemas into typed SDK bindings and asks the LLM to write **one short program** (`async/await` + loops + filters) executed in an isolated sandbox; only the final filtered `stdout`/return value enters the LLM context—eliminating intermediate inference round-trips and `O(N)` context pollution.
+   With stdio, standard output *is* the connection, and each line must be a JSON-RPC message. Any other text cannot be parsed. Send logs to standard error, and set that up before importing libraries that may print.
 
-8. **What is the "Confused Deputy / Token Passthrough" vulnerability in remote MCP servers, and how does RFC 9728 + RFC 8707 prevent it?**
-   If an MCP Server blindly accepts an OAuth bearer token minted for a broad audience (e.g., an enterprise Graph API token) or uses its own static admin service account on behalf of unverified callers, an attacker or compromised client can abuse privileges it should not hold. MCP's authorization spec requires OAuth 2.1 with **Protected Resource Metadata (RFC 9728)** and **Resource Indicators (RFC 8707)** so tokens are cryptographically audience-bound (`aud`) to that specific MCP Server URI, and downstream calls use explicit On-Behalf-Of (OBO) or scoped user tokens.
+   </details>
 
-9. **How does MCP `Sampling` work, and what guardrail should the Host enforce before honoring `sampling/createMessage`?**
-   `Sampling` reverses request direction: the **Server** sends `sampling/createMessage` to the **Client/Host** so the Server can leverage LLM intelligence without holding API keys. Per the MCP specification, Hosts **SHOULD** keep a human in the loop with visibility to review/edit/reject sampled prompts and completions—and in production enterprise hosts, enforce explicit human approval for untrusted servers, restrict or scope tool access on sampled calls (`2025-11-25` sampling tools), and cap token/recursion depth.
+3. **Why have tools, resources and prompts, and not only tools?**
+
+   <details><summary>Answer</summary>
+
+   They record who decides. The user starts a prompt, the application attaches a resource, the model calls a tool. Making everything a tool costs extra model calls for text the application already needs, and blurs reading with changing, which makes permissions harder.
+
+   </details>
+
+4. **How did remote MCP change from 2024 to 2026, and why?**
+
+   <details><summary>Answer</summary>
+
+   The 2024 version needed a permanent event stream plus a second address for sending, which suited neither load balancers nor serverless platforms. Streamable HTTP (2025) used one address, but still allowed sessions tied to a server. Revision 2026-07-28 removed the handshake and sessions: each request carries its version and capabilities, so any copy can answer. Lasting state uses explicit IDs, and questions to the user travel in results as `input_required`.
+
+   </details>
+
+5. **When do you return a JSON-RPC error, and when a result with `isError: true`?**
+
+   <details><summary>Answer</summary>
+
+   An error for a broken request: bad JSON (`-32700`), an invalid message (`-32600`), an unknown method (`-32601`), missing metadata or an unknown tool or resource (`-32602`), an unsupported version (`-32022`). An error *result* when the request was understood but failed: a wrong value, a missing record, a rate limit. The model sees the second kind and can correct itself, so say what to try. (Before 2026-07-28 a missing resource was `-32002`; clients should still accept it from older servers.)
+
+   </details>
+
+6. **When would you build a command-line tool with a skill instead of an MCP server?**
+
+   <details><summary>Answer</summary>
+
+   When the agent already works in a sandboxed shell and a mature command exists. It costs no idle tokens, output can be filtered with a pipe before the model sees it, and models know popular tools well. The skill adds your team's rules. Choose a server when users have no shell, or when access must be signed in per person, limited and logged centrally.
+
+   </details>
+
+7. **What does Code Mode remove from an ordinary tool loop?**
+
+   <details><summary>Answer</summary>
+
+   The model call between steps and the intermediate data in the conversation. Checking 200 tickets becomes one program that loops and prints a few lines. It adds a sandbox to run and secure, and per-action approval becomes harder, so checks must be inside the functions the program calls.
+
+   </details>
+
+8. **Explain the confused deputy in a remote MCP server and how the specification addresses it.**
+
+   <details><summary>Answer</summary>
+
+   The server has access of its own, or accepts tokens meant for others, and an attacker gets it to act for them. The specification makes the server publish where its tokens come from (RFC 9728), has clients request tokens for that server (RFC 8707), requires the server to check that a token was issued for it, and forbids passing it on. For the next service, exchange it for a separate token that still names the user.
+
+   </details>
+
+9. **A server needs the user's confirmation halfway through a call. How does that work now, and what can go wrong?**
+
+   <details><summary>Answer</summary>
+
+   It returns `resultType: "input_required"` with an elicitation request, in a mode the client has declared, and optional `requestState`. The client asks the user and repeats the call with a new ID, the answers and the state. Treat the returned state as hostile: sign it, and include the user, the request it belongs to and an expiry. The client may never come back, so do nothing irreversible before the answer. If a confirmation must work only once, record its use on the server.
+
+   </details>
 
 ---
 
 ## ✅ Best practices checklist
 
-- [ ] **Hard rule:** Never write logs, banners, or `print()` output to `stdout` (`fd 1`) in a `Stdio` MCP server; route all diagnostics exclusively to `stderr` (`fd 2`).
-- [ ] **Hard rule:** Validate the `Origin` header on every local HTTP MCP request (`MUST` in spec) and bind local listeners to `127.0.0.1` rather than `0.0.0.0` (`SHOULD` in spec, mandatory in zero-trust practice) to block browser DNS rebinding.
-- [ ] **Hard rule:** Enforce the JSON-RPC handshake barrier (`initialize` → `InitializeResult` → `notifications/initialized`, rejecting premature or duplicate `initialize` calls with `-32600`) and never emit responses for notifications (`id` omitted).
-- [ ] **Hard rule:** Return recoverable tool execution failures as `result: { content: [...], isError: true }` with concrete remediation hints—reserve JSON-RPC `error` objects (`-32700`, `-32600`, `-32601`, `-32602`, and MCP `-32002` resource-not-found) for protocol/schema violations.
-- [ ] **Hard rule:** Treat `ToolAnnotations` (`readOnlyHint`, `destructiveHint`) from third-party or remote servers as untrusted hints; always require Host human consent for destructive or external-world side effects.
-- [ ] **Hard rule:** Validate OAuth 2.1 `aud` / RFC 8707 `resource` claims on remote `Streamable HTTP` servers and forbid raw upstream token passthrough.
-- [ ] **Hard rule:** Cap every tool output payload (row limits, byte budgets, `response_format="concise"` defaults, and explicit pagination cursors) so one call cannot blow out the context window.
-- [ ] **Hard rule:** Enforce server-side Client `Roots` path containment—combining lexical `..` segment rejection with OS-level `Path.resolve().is_relative_to(root.resolve())` canonicalization on real filesystems so symlinks cannot escape workspace roots.
-- [ ] **Judgement call:** Consolidate chatty N+1 CRUD endpoints into `5–15` intent-aligned, poka-yoke tools that accept semantic domain identifiers (`repo_name`, `customer_email`) instead of opaque internal UUIDs.
-- [ ] **Judgement call:** Enable **Dynamic Tool Search (`defer_loading`)** once active tool definitions exceed `~15–20` tools or `~8,000` prefix tokens, preserving prompt KV-cache stability when hydrating schemas.
-- [ ] **Judgement call:** Prefer a **CLI + `SKILL.md`** over a custom MCP server when the agent runs in a sandboxed coding harness and mature CLIs (`gh`, `kubectl`, `aws`, `jq`) already exist.
-- [ ] **Judgement call:** Keep `SKILL.md` files under `~500` lines; push reference tables into `references/*.md` and deterministic validation math into `scripts/*.py` so script source code never consumes context tokens.
-- [ ] **Judgement call:** Use **Code Mode / Programmatic Tool Calling** when tasks chain `3+` sequential API calls, pagination loops, or cross-tool joins whose intermediate payloads the LLM does not need to reason over token-by-token.
+- [ ] **Hard rule:** On stdio, write only MCP messages to standard output.
+- [ ] **Hard rule:** Check `Origin` on HTTP servers, and listen on `127.0.0.1` when local.
+- [ ] **Hard rule:** Treat each request as independent. Return an ID for lasting state, and check permission on every use.
+- [ ] **Hard rule:** Never answer a notification.
+- [ ] **Hard rule:** Report failures the model can fix as results with `isError: true` and a helpful message.
+- [ ] **Hard rule:** Sign `requestState`, and tie it to the user, the request and a time limit.
+- [ ] **Hard rule:** Treat annotations from servers you do not control as unverified, and ask before destructive actions.
+- [ ] **Hard rule:** Accept only tokens issued for your server, and never pass them on.
+- [ ] **Hard rule:** Limit the size of every result and say how to get more.
+- [ ] **Hard rule:** Check file paths after resolving `..` and symbolic links.
+- [ ] **Hard rule:** Never ask for passwords or keys in a form; use URL mode.
+- [ ] **Judgement call:** Aim for 5 to 15 tools shaped like tasks, accepting names people know.
+- [ ] **Judgement call:** Use tool search beyond about 15 to 20 tools or 8,000 tokens of descriptions.
+- [ ] **Judgement call:** Prefer a known command plus a skill when the agent has a shell.
+- [ ] **Judgement call:** Keep `SKILL.md` under 500 lines, with tables in reference files and calculations in scripts.
+- [ ] **Judgement call:** Use Code Mode when several calls feed one answer.
+- [ ] **Judgement call:** Support older protocol versions through an SDK while your users still need them.
+
+The agent can now reach other systems and act through them. The next chapter gives it something harder: finding the right page among a hundred thousand documents, and never showing a page that the reader may not see.
 
 ---
 
 **Previous:** [03 · Context Engineering, Compaction & Memory Architectures ←](03-context-engineering-and-memory-architectures.md) · **Index:** [README](README.md) · **Next:** [05 · Agentic RAG, Hybrid Search & Enterprise Grounding →](05-rag-agentic-search-and-enterprise-knowledge.md)
-

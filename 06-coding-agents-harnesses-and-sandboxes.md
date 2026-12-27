@@ -1,118 +1,281 @@
 # 06 · Coding Agents, CLI Harnesses & Execution Sandboxes
 
-> **A frontier model is only half of a coding agent—the other half is the Agent-Computer Interface (ACI) harness and the kernel isolation boundary wrapped around it.**
-> Hand the exact same model raw `vim`, unbounded `cat`, fragile line-number diffs, and an unsandboxed host shell, and it will corrupt files, overflow its own context window, and leak `env` secrets on the first prompt-injected `Makefile`. Production harnesses (Claude Code, GitHub Copilot CLI, Codex CLI, Cursor, SWE-agent, OpenHands) win through **uniqueness-checked surgical edits**, **compiler/LSP verification loops**, **Git worktree isolation**, and **hardware or syscall sandboxes (`Seatbelt`/`Landlock`, `gVisor`, `Firecracker`) paired with secret-injecting egress proxies**.
+The invoice agent found out *why* INV-9042 failed: the currency lookup timed out, on *attempt 1 of 1*. Re-queueing helped once. The real fault is a function that promises three attempts and makes one. In this chapter the agent fixes it.
+
+An agent that changes code needs two things the earlier ones did not. It needs tools for editing that make mistakes visible at once, because one wrong character can break a program. And it needs walls, because running a project's tests means running whatever that project contains.
 
 **In this chapter:**
-[Beginner mental model](#-beginner-mental-model--60-second-intuition) ·
-[Precise definitions](#precise-definitions) ·
-[Coding agent harness & ACI](#anatomy-of-a-production-coding-agent-harness) ·
-[Instruction hierarchy & worktrees](#repository-instruction-hierarchy--git-worktrees) ·
-[Sandboxes & kernel isolation](#code-execution-sandboxes--kernel-isolation-internals) ·
-[Patterns](#-design-patterns-in-play) ·
+[An agent that fixes a bug](#-beginner-mental-model--60-second-intuition) ·
+[Inside a coding harness](#anatomy-of-a-production-coding-agent-harness) ·
+[Project rules and parallel work](#repository-instruction-hierarchy--git-worktrees) ·
+[Sandboxes and secrets](#code-execution-sandboxes--kernel-isolation-internals) ·
+[Definitions](#precise-definitions) ·
 [Interview questions](#-senior-level--fde-interview-questions) ·
 [Checklist](#-best-practices-checklist)
+
+**Previous:** [05 · Agentic RAG, Hybrid Search & Enterprise Grounding ←](05-rag-agentic-search-and-enterprise-knowledge.md) · **Index:** [README](README.md) · **Next:** [07 · Multi-Agent Systems, Subagent Topologies & Protocols →](07-multi-agent-systems-and-subagent-topologies.md)
 
 ---
 
 ## 🌱 Beginner Mental Model & 60-Second Intuition
 
-> 🌍 **Real-world analogy:** Imagine hiring a **brilliant robotic surgeon (`LLM`)**:
-> 1. **The Harness & ACI**: You don't hand a robot a rusty kitchen knife (`sed -i`) or ask it to rebuild the patient's entire organ from scratch (`whole-file rewrite`). You equip it with a **guided laser scalpel** (`old_str → new_str` uniqueness-checked edit) that refuses to cut unless the target tissue landmarks match *uniquely*, plus an **instant biopsy monitor** (`LSP + pytest` verification loop) that beeps the millisecond a suture is misaligned.
-> 2. **Git Worktrees**: When three surgeons operate in parallel, they don't crowd around one operating table bumping elbows (`.git/index.lock`); each gets an **isolated operating suite (`git worktree`)** backed by the same central hospital blood bank (`.git/objects`).
-> 3. **Execution Sandbox & Egress Proxy**: Finally, when testing an untrusted experimental culture (`npm install` / LLM-generated `bash`), you run it inside a **negative-pressure BSL-4 glovebox (`Firecracker MicroVM`)**—never handing your master hospital keycard (`GITHUB_TOKEN`) inside the box, instead swiping badges at an **outside airlock proxy**.
+You already know how you fix a bug: run the failing test, read the code, make a small change, run the test again. A coding agent does the same, with the loop from chapter 00 and three or four tools. What makes it work well is that the *test* decides when the job is finished, and not the model.
+
+A coding harness is therefore mostly good tools plus honest feedback. A sandbox limits the damage when something goes wrong, by accident or because somebody planted an instruction in the code.
 
 ### Compass: How to read this chapter if you're new
 
-| Concept | Plain-English Role | The #1 Question It Answers |
-|---|---|---|
-| **SWE-agent ACI & Surgical `edit`** | Purpose-built navigation (`ripgrep`, `glob`, windowed `view`) and context-anchored `old_str → new_str` file mutations with syntax/linter guardrails. | *"Why do agents corrupt code with raw line-number diffs or whole-file rewrites?"* |
-| **Deterministic Verification Loops** | Closing every edit cycle with fast AST checks, LSP diagnostics, typecheckers (`tsc`/`mypy`), and targeted unit tests. | *"What turns a brittle one-shot code generator into a self-correcting autonomous engineer (e.g., jumping from ~60% to ~90%+ pass rates in illustrative multi-turn loops)?"* |
-| **`AGENTS.md` Hierarchy & Git Worktrees** | Lazy directory-scoped repository memory plus zero-copy parallel checkout directories sharing `.git/objects`. | *"How do 4 parallel coding subagents edit the same repo simultaneously without trampling each other's files?"* |
-| **Seatbelt/Landlock vs. gVisor vs. Firecracker** | Choosing between local OS process restrictions, user-space syscall interception, and KVM hardware-virtualized MicroVMs. | *"Why is a plain `docker run` container NOT a safe multi-tenant sandbox for untrusted LLM code?"* |
-| **Network Egress Proxy Secret Injection** | Keeping real API tokens out of sandbox `env` variables and injecting auth headers at a host-allowlisted outbound proxy. | *"How can a sandboxed agent push to GitHub without prompt injection stealing `GITHUB_TOKEN`?"* |
+Run stage 6. Then read the first main section for how real harnesses do the same thing at scale, and the third before you let an agent run commands on a computer you care about. The middle section matters once several agents, or an agent and you, work on one project.
 
----
+### Stage 6 of the invoice agent: fix the cause
 
-## Precise definitions
+This program creates a small project in a folder called `demo_repo`, with the faulty function and a test that fails. Then it gives the agent three tools: run the tests, view a file, and replace a piece of text. As before, a script stands in for the model, but the tools and the tests are real. One of the scripted steps is a careless edit, so you can see what the tool does with it. Save it as `stage6_coding_agent.py`:
 
-Coding-agent infrastructure spans compiler tooling, Git internals, and Linux kernel virtualization. Pin down exact meanings first:
+```python
+"""Stage 6: the agent fixes the code that made the invoice fail, and a test decides when it is done."""
+import json
+import subprocess
+import sys
+from pathlib import Path
 
-| Term | Plain-English + Formal runtime meaning | Senior FDE trap |
-|---|---|---|
-| **Agent-Computer Interface (`ACI`)** | **Plain English:** The observation and action surface designed specifically for an LLM's cognitive strengths and blind spots (bounded outputs, context-anchored edits, immediate lint feedback)—coined by Princeton's **SWE-agent** paper. | Assuming a raw Linux bash terminal (`vim`, `cat`, `find /`, `sed`) is optimal for LLMs just because human engineers use it. |
-| **Surgical `old_str → new_str` Edit** | **Plain English:** A file-mutation primitive (popularized by Anthropic's `str_replace_editor` in Oct 2024, building on SWE-agent's lint-guarded `edit`) requiring `old_str` to match **exactly `1` occurrence** (`count == 1`) before replacing it atomically with `new_str`. | Using `str.replace(old, new)` without a `count == 1` guard—silently mutating 5 identical `return False` lines across a 900-line module! |
-| **LSP (`Language Server Protocol`)** | **Plain English:** Incremental compiler daemon (`tsserver`, `pyright`, `rust-analyzer`, `gopls`) providing symbol definitions, call references, and live type diagnostics in milliseconds. | Running full `mvn clean test` (`90s`) to catch a typo that LSP `textDocument/publishDiagnostics` flags in `40 ms`. |
-| **Directory-Scoped Instructions (`AGENTS.md` / `CLAUDE.md`)** | **Plain English:** Hierarchical Markdown rulebooks placed at repo root and subdirectories (`services/payments/AGENTS.md`), merged root-to-leaf lazily when the agent touches files in that path. | Stuffing monorepo rules for 40 microservices into one 18,000-token root file instead of scoping rules to subdirectories. |
-| **Git Linked Worktree (`git worktree`)** | **Plain English:** An additional checked-out working directory with its own isolated `HEAD` and staging `index`, sharing the single underlying `.git/objects` store with zero object duplication. | Running `git clone` 5 times for a 10 GB monorepo (`50 GB` disk + minutes of network wait) or running parallel agents in one working tree. |
-| **OS Process Sandbox (`Seatbelt` / `Landlock` / `bwrap`)** | **Plain English:** Kernel LSM / seccomp policies restricting which paths and network sockets a local child process may open, **while still sharing the host OS kernel**. | Deploying `bubblewrap` or plain Docker alone to run *adversarial multi-tenant SaaS user code*—one host kernel CVE compromises the node. |
-| **`gVisor` (`runsc` Sentry)** | **Plain English:** A user-space application kernel written in memory-safe Go that intercepts guest syscalls so untrusted processes never invoke most host Linux syscalls directly. | Ignoring `gVisor`'s filesystem I/O overhead on `node_modules`-heavy `npm install` / `git status` workloads without benchmarking first. |
-| **`Firecracker` MicroVM** | **Plain English:** A minimalist Rust Virtual Machine Monitor (`VMM`) using Linux **KVM hardware virtualization** to boot an isolated guest kernel + rootfs in `< 125 ms` (`< 10 ms` from snapshot) with `< 5 MiB` memory overhead. | Using bloated legacy VMs (`QEMU` default PC model with PCI/USB/BIOS emulation taking `5–15s` to boot) when sub-100ms CoW MicroVM snapshots exist. |
-| **Secret-Injecting Egress Proxy** | **Plain English:** An outbound HTTP/TLS proxy **outside** the sandbox that validates target hostnames (`api.github.com`) and swaps dummy sandbox tokens for real `Authorization` headers on the wire. | Passing `OPENAI_API_KEY` or `PROD_DB_URL` into `docker run -e ...`, where `env` or `/proc/self/environ` exposes it to any child script. |
+from invoice_agent import id_schema, run_agent
 
-> 🧠 **Reframe:** **Autonomy is a function of feedback loop tightness divided by blast radius.** Tight ACI tools (`edit` + `ripgrep` + `LSP` + `pytest`) let the agent converge rapidly; hardware/kernel sandboxes + worktrees + egress proxies guarantee a bad action cannot corrupt sibling tasks, the host OS, or production credentials.
+REPO = Path("demo_repo")
+FX = '''def fetch_rate(call, attempts=3):
+    for attempt in range(attempts):
+        try:
+            return call()
+        except TimeoutError:
+            return None
+    raise TimeoutError("rate service did not answer")
+'''
+TEST = '''import unittest
+from fx import fetch_rate
+
+
+class FetchRateTest(unittest.TestCase):
+    def test_retries_after_a_timeout(self):
+        replies = iter([TimeoutError(), 1.10])
+
+        def call():
+            reply = next(replies)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        self.assertEqual(fetch_rate(call), 1.10)
+
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+viewed = {}
+
+
+def inside(name):
+    path = (REPO / name).resolve()
+    if not path.is_relative_to(REPO.resolve()):
+        raise PermissionError(f"{name} is outside the project")
+    return path
+
+
+def test_process():
+    return subprocess.run([sys.executable, "-B", "test_fx.py"], cwd=REPO, capture_output=True,
+                          text=True, timeout=20)
+
+
+def run_tests(args):
+    done = test_process()
+    return f"exit code {done.returncode}\n" + "\n".join(done.stderr.splitlines()[-6:])
+
+
+def view_file(args):
+    text = inside(args["path"]).read_text(encoding="utf-8")
+    viewed[args["path"]] = text
+    return "\n".join(f"{n}| {line}" for n, line in enumerate(text.splitlines(), 1))
+
+
+def edit_file(args):
+    path = inside(args["path"])
+    if path.name.startswith("test_"):
+        raise PermissionError("tests are read-only for this task")
+    text = path.read_text(encoding="utf-8")
+    if viewed.get(args["path"]) != text:
+        raise RuntimeError("view the file first; it is unread or has changed")
+    count = text.count(args["old"])
+    if count != 1:
+        raise ValueError(f"old text found {count} times; it must match exactly once")
+    updated = text.replace(args["old"], args["new"])
+    compile(updated, args["path"], "exec")          # refuse an edit that breaks the syntax
+    path.write_text(updated, encoding="utf-8")
+    viewed[args["path"]] = updated
+    return "edited " + args["path"]
+
+
+def fields(*names):
+    return {"type": "object", "properties": {n: {"type": "string"} for n in names}, "required": list(names)}
+
+
+TOOLS = {
+    "run_tests": {"description": "Run the project's tests.", "input_schema": fields(),
+                  "changes_data": False, "run": run_tests},
+    "view_file": {"description": "Show a file with line numbers.", "input_schema": id_schema("path"),
+                  "changes_data": False, "run": view_file},
+    "edit_file": {"description": "Replace old text, which must occur exactly once, with new text.",
+                  "input_schema": fields("path", "old", "new"), "changes_data": True, "run": edit_file},
+}
+
+SCRIPT = [
+    ("run_tests", {}),
+    ("view_file", {"path": "fx.py"}),
+    ("edit_file", {"path": "fx.py", "old": "return", "new": "continue"}),
+    ("edit_file", {"path": "fx.py", "old": "            return None", "new": "            continue"}),
+    ("run_tests", {}),
+]
+
+
+def scripted_model(messages, tools):
+    step = (len(messages) - 1) // 2
+    if step == len(SCRIPT):
+        return {"stop_reason": "end_turn", "cost_usd": 0.01, "content": [{"type": "text", "text":
+                "fetch_rate gave up after the first timeout. It now retries, and the test passes."}]}
+    name, arguments = SCRIPT[step]
+    return {"stop_reason": "tool_use", "cost_usd": 0.01, "content": [
+        {"type": "tool_use", "id": f"call_{step}", "name": name, "input": arguments}]}
+
+
+if __name__ == "__main__":
+    if REPO.exists():
+        raise SystemExit(f"Delete the folder {REPO} from the last run first.")
+    REPO.mkdir()
+    (REPO / "fx.py").write_text(FX, encoding="utf-8")
+    (REPO / "test_fx.py").write_text(TEST, encoding="utf-8")
+    answer, messages = run_agent("The test in demo_repo fails. Fix the code, not the test.",
+                                 scripted_model, TOOLS, approve=lambda name, args: True)
+    for message in messages[1:]:
+        for block in message["content"]:
+            if block["type"] == "tool_use":
+                print("CALL  ", block["name"], json.dumps(block["input"]))
+            elif block["type"] == "tool_result":
+                print("RESULT", block["content"].replace("\n", "\n       "))
+    if test_process().returncode != 0:              # the program decides, not the model
+        raise SystemExit("REJECTED: the model stopped, but the tests still fail")
+    print("ANSWER", answer)
+```
+
+```text
+CALL   run_tests {}
+RESULT exit code 1
+       AssertionError: None != 1.1
+       
+       ----------------------------------------------------------------------
+       Ran 1 test in 0.001s
+       
+       FAILED (failures=1)
+CALL   view_file {"path": "fx.py"}
+RESULT 1| def fetch_rate(call, attempts=3):
+       2|     for attempt in range(attempts):
+       3|         try:
+       4|             return call()
+       5|         except TimeoutError:
+       6|             return None
+       7|     raise TimeoutError("rate service did not answer")
+CALL   edit_file {"path": "fx.py", "old": "return", "new": "continue"}
+RESULT ERROR: ValueError: old text found 2 times; it must match exactly once
+CALL   edit_file {"path": "fx.py", "old": "            return None", "new": "            continue"}
+RESULT edited fx.py
+CALL   run_tests {}
+RESULT exit code 0
+       .
+       ----------------------------------------------------------------------
+       Ran 1 test in 0.000s
+       
+       OK
+ANSWER fetch_rate gave up after the first timeout. It now retries, and the test passes.
+```
+
+The bug is on line 6. After the first timeout the function returns `None`, so the loop never reaches a second attempt.
+
+Look at the careless edit. The word `return` occurs twice. A simple "replace all" would have changed line 4 as well and broken the function. The tool refused and explained why, and the next try was precise.
+
+The tools contain a few more protections. The file must have been viewed, and be unchanged since. A result that is not valid Python is refused. Files that start with `test_` cannot be edited, because the easiest way to make a test pass is to weaken it. And after the agent says it is done, the program runs the tests once more itself, and prints the answer only if they pass. Remove the fourth step from `SCRIPT` to see a false claim rejected.
+
+One protection is missing: `run_tests` runs on your own computer, with all your permissions. That is acceptable here, because the program wrote every file itself. It refuses to start if `demo_repo` already exists, so delete that folder before running it again. For a project from somewhere else, you need the last part of this chapter.
 
 ---
 
 ## Anatomy of a Production Coding Agent Harness
 
 ### 1 · In one line
-`✅ Canonical` Production coding harnesses wrap the LLM in a **poka-yoke Agent-Computer Interface (ACI)**—bounded `ripgrep`/`glob`/`view` navigation, **exact-uniqueness `old_str → new_str` surgical edits**, and **closed-loop syntax/LSP/test verification**—rather than raw whole-file rewrites or unconstrained shell streams.
+
+`✅ Canonical` Give the model small, bounded views of the code, edits that must match exactly one place, and quick, objective feedback after each change.
 
 ### 2 · 🌍 Real-world analogy
-> Editing a 1,500-line source file via **whole-file regeneration** is like **retyping an entire 40-page legal contract from memory just to change Clause 14.b**—you pay for 40 pages of typing, wait 45 seconds, and risk accidentally dropping Clause 29! Editing via **raw line-number diffs (`@@ -412,7 +412,9 @@`)** is like telling a printer *"replace words 3,410 through 3,428"* without counting accurately. **Uniqueness-checked `old_str → new_str` editing** quotes the exact sentence before and after Clause 14.b: if that exact 3-line block appears *once*, the swap is mathematically unambiguous; if `0` or `2+` times, the harness rejects the edit before touching disk.
+
+To change one clause in a 40-page contract, you do not retype the contract. You also do not say "change the 3,410th word". You quote the clause and write the new one next to it.
 
 ### 3 · The problem it solves
-Princeton's **SWE-agent** paper (`arXiv:2405.15793`) proved that the interface around the LLM is a first-order determinant of coding performance: on full SWE-bench, SWE-agent (GPT-4 Turbo) reached **`12.5%`** against **`3.8%`** for the prior non-interactive RAG baseline, and in its controlled **same-model SWE-bench Lite ablation**, replacing a raw bash-only shell (**`11.0%`**) with SWE-agent's purpose-built ACI (windowed 100-line viewer + lint-guarded `edit start_line:end_line` + bounded search) jumped resolution to **`18.0%`** (`~1.64×`). Anthropic subsequently evolved that edit primitive in October 2024 into **exact `old_str → new_str` string replacement (`str_replace_editor`)**, eliminating line-number counting altogether—a pattern now standard across Claude Code, GitHub Copilot CLI, and Cursor (alongside Codex CLI's context-anchored `apply_patch`).
 
-| Naive / Legacy approach | What it actually cost you in production |
-|---|---|
-| **Whole-file regeneration (`write_file` on 1,200-line files)** | Emits `8,000+` output tokens (`~30–60s` generation latency), frequently truncates or emits `// ... rest of code unchanged ...` comments that silently delete production logic! |
-| **Strict unified `diff`/`patch` with LLM-counted line numbers** | Transformers tokenize subwords, not 1-based line numbers; off-by-two hunk headers (`@@ -184,6 +184,8 @@`) cause `git apply` / `patch` rejections on valid fixes. |
-| **Unbounded `cat` / `find .` / test runner stdout** | Running `cat dist/bundle.js` or a verbose test suite dumps `250,000` tokens of stack traces into `messages[]`, evicting architectural context in a single turn. |
-| **Applying syntax-broken edits without immediate guardrails** | An unclosed parenthesis cascades across 4 subsequent edits until the file is unparseable and the agent gives up and rewrites from scratch. |
+You might expect a capable model to do well with just a shell. In 2024 the authors of **SWE-agent** tested that. They used SWE-bench, a collection of real GitHub issues with tests that show whether a fix works. With the *same* model (GPT-4 Turbo), on the smaller SWE-bench Lite set:
+
+- with only a shell: 11.0% of issues solved
+- with purpose-built viewing, searching and editing tools: **18.0%**
+
+On the full set their agent solved 12.5%, against 3.8% for the best earlier system, which searched for code and did not interact with it. They called the design of such tools the **agent-computer interface (ACI)**.
+
+The percentages are historical. Later models score far higher, and public scores have become hard to interpret: OpenAI stopped reporting the *SWE-bench Verified* subset because flawed tests and leaked solutions distort it. The lesson about tools has aged better than the numbers.
+
+What goes wrong without good tools:
+
+- **Rewriting whole files.** A 1,200-line file takes thousands of output tokens and a lot of time, and the model may write `// ... rest unchanged ...` where code used to be.
+- **Edits by line number.** Models count poorly. A patch that says "line 184" when it means 186 is rejected, or lands in the wrong place.
+- **Unlimited output.** One `cat` of a generated file can fill the context.
+- **Late feedback.** A missing bracket noticed four edits later takes much longer to find.
 
 ### 4 · Why it was designed this way (forcing constraint & invariant)
-- **The forcing constraint:** Autoregressive LLMs excel at **copying local lexical anchors verbatim** (`old_str`) and generating compact local deltas (`new_str`), whereas they are unreliable at arithmetic line-offset counting and expensive at `O(file_size)` output token generation.
-- **The invariant:** **Every file mutation must (1) match a unique verbatim anchor (`occurrences == 1`) in the current on-disk file, (2) preserve syntactic well-formedness (or surface diagnostics immediately), and (3) return bounded, high-signal verification output (`head/tail` + error summary) before the task can be marked complete.**
-- **Why context-anchored patchers (`old_str → new_str` and V4A context diffs) work:** Whether implemented as Claude/Copilot's `edit(path, old_str, new_str)` or Codex CLI's `apply_patch` (`*** Update File` context hunks without brittle line numbers), anchoring on surrounding code lines turns silent corruption into a deterministic fast-fail diagnostic.
+
+Models are good at copying text exactly and poor at counting. So the editing tool asks for the thing they do well: quote the old text, then write the new text. If the old text occurs exactly once, there is only one possible meaning. If it occurs zero or several times, refusing costs a moment, while guessing could damage the file.
+
+There are two common forms. Claude Code and Copilot CLI use a replace tool much like the one in stage 6. Codex CLI uses `apply_patch`, a patch format in which surrounding lines, not line numbers, show the place.
+
+**The rule for every change:** it matches one place in the *current* file, it leaves the file readable by the compiler, and the result of a check goes back to the model before the task can be called complete.
 
 ### 5 · 🏗️ How it works internally
+
 ```mermaid
 flowchart TD
-    TASK["Bug / Feature Prompt"] --> NAV["Bounded Discovery<br/>glob · ripgrep (glob+limit) · LSP refs"]
-    NAV --> VIEW["Windowed File Read<br/>view(path, line_range)"]
-    VIEW --> EDIT["Surgical Edit Gate<br/>Assert occurrences(old_str) == 1"]
-    EDIT -->|"0 or >1 matches"| DIAG1["Reject + Return Match Line Hints"]
-    DIAG1 --> VIEW
-    EDIT -->|"Unique match"| VERIFY["Verification Funnel<br/>AST/LSP (<100ms) -> Targeted Test (<5s)"]
-    VERIFY -->|"Compile / Test Failure"| DIAG2["Bounded Error Diff -> Self-Correct"]
-    DIAG2 --> EDIT
-    VERIFY -->|"Green"| DONE["Task Verified & Ready"]
+    TASK["Task"] --> NAV["Search: file names,<br/>text, definitions"]
+    NAV --> VIEW["View a few lines"]
+    VIEW --> EDIT{"Old text occurs<br/>exactly once?"}
+    EDIT -->|"no"| VIEW
+    EDIT -->|"yes"| FAST["Quick check:<br/>syntax and types"]
+    FAST -->|"errors"| EDIT
+    FAST -->|"clean"| TEST["Run the nearest test"]
+    TEST -->|"fails"| VIEW
+    TEST -->|"passes"| ALL["Run the wider tests once"]
 ```
 
-Inside a staff-grade coding harness, four subsystems cooperate tightly:
-1. **Search Hierarchy (`LSP / Symbol Index > glob > ripgrep --glob > shell`)**: `ripgrep` respects `.gitignore` automatically, skips binary/minified artifacts, and enforces `head_limit` so searches return in `< 50 ms` without overflowing context.
-2. **Read-Before-Write & Optimistic Concurrency**: The harness tracks each file's last-read mtime/SHA-256; if a formatter, background watcher, or user edited the file since `view()`, `edit()` rejects stale mutations and prompts a fresh read.
-3. **Syntax & LSP Fast-Reject Gate**: Checking `ast.parse` / Tree-sitter / `LSP publishDiagnostics` immediately after an edit catches missing imports, wrong argument counts, and syntax errors in `< 100 ms`—saving minutes of CI test spin-up.
-4. **Targeted-to-Broad Test Escalation**: Run only the single test selector covering the touched module (`pytest tests/test_auth.py -k test_expired_jwt -q`) during iteration, escalating to full suite/lint checks once targeted tests turn green.
+**Finding code.** Harnesses offer search by file name (*glob* patterns such as `**/*Test.kt`) and by content, usually with `ripgrep`, which is fast and skips files Git ignores. Where available, a **language server** is better still. This is the program behind "go to definition" in your editor, and it speaks the **Language Server Protocol (LSP)**. It knows that a method is *called* here and merely *mentioned* there.
+
+**Reading before writing.** The harness remembers a fingerprint of each file as the model last saw it. If you or a formatter changed the file since, the edit is refused and the model looks again. Databases call this **optimistic concurrency**: no locks, just a check at the moment of writing.
+
+**Checking in order of speed.** First syntax, in milliseconds. Then types, from the language server or compiler. Then the one test that covers the change. The full suite runs once at the end. Running a twelve-minute suite after every edit would make the agent unusable.
 
 ### 6 · 💻 Concrete Example
+
 ```python
 # fragment
-# 🔴 Buggy / Naive: Blind string.replace mutates EVERY matching block in the file
-# silently and writes broken Python syntax directly onto disk!
+# 🔴 Changes every match, and saves the file even if it no longer compiles
 def unsafe_blind_replace(file_path: str, old_snippet: str, new_snippet: str) -> None:
     raw_source = open(file_path, encoding="utf-8").read()
-    # If old_snippet is "return None", all 6 functions in the file get corrupted!
     mutated = raw_source.replace(old_snippet, new_snippet)
     open(file_path, "w", encoding="utf-8").write(mutated)
 ```
 
+Stage 6 has a compact version of the repaired tool. This fuller one keeps files in memory, uses SHA-256 fingerprints, reports the line numbers of ambiguous matches, and compiles Python code (without running it) before accepting a change.
+
 ```python
-# 🟢 Production-Grade & Complete: Uniqueness-checked surgical editor with SHA-256
-# read-before-write optimistic concurrency, overlapping-match detection, and AST guard.
-import ast
+# 🟢 Edits must match one place in an unchanged file and leave valid Python
 import hashlib
 from dataclasses import dataclass
 from typing import Dict
@@ -181,7 +344,7 @@ class SurgicalWorkspaceEditor:
         # Deterministic syntax gate for Python files BEFORE committing mutation
         if path.endswith(".py"):
             try:
-                ast.parse(candidate, filename=path)
+                compile(candidate, path, "exec")
             except SyntaxError as exc:
                 return EditOutcome(
                     False,
@@ -190,7 +353,7 @@ class SurgicalWorkspaceEditor:
 
         self.files[path] = candidate
         self._viewed_sha256[path] = self._sha256(candidate)
-        return EditOutcome(True, f"Applied surgical edit at line {match_lines[0]} (AST valid).")
+        return EditOutcome(True, f"Applied surgical edit at line {match_lines[0]} (syntax valid).")
 
 
 if __name__ == "__main__":
@@ -233,92 +396,103 @@ if __name__ == "__main__":
 ```
 
 ### 7 · 🔍 Step-by-Step Dry Run / State Trace
-Follow `SurgicalWorkspaceEditor` through the four-step read-before-write and self-correction loop on `parser.py`:
 
-| Step | Agent Call | `match_lines` / SHA Gate | AST Check | Disk State & Diagnostic Returned | Why ACI Design Saves the Run |
-|---:|---|---|---|---|---|
-| 0 | `apply_edit` before `view_file()` → then `view_file("parser.py")` | `_viewed_sha256` missing → recorded | Skipped | **Unchanged**; `"Stale or unread file..."` until viewed | Enforces read-before-write optimistic concurrency |
-| 1 | `old_str = "        return ''"` | `[3, 8]` (`count = 2`) | Skipped | **Unchanged**; `"Ambiguous... lines [3, 8]. Include 2-3 surrounding lines"` | Prevents silent mutation of `parse_header` at line 3 |
-| 2 | `old_str` includes `def parse_footer...`, `new_str` omits `:` (`if not raw`) | `[6]` (`count = 1`) | **Fails** (`SyntaxError line 7`) | **Unchanged**; `"SyntaxError rejected at line 7... Original file preserved"` | Blocks cascading syntax corruption immediately |
-| 3 | Agent fixes missing `:` on `if not raw:` | `[6]` (`count = 1`) | **Passes** | **Committed** + SHA updated; `"Applied surgical edit at line 6 (AST valid)"` | Deterministic convergence in 1 lightweight retry |
+| Attempt | Outcome | What the model learns |
+|---|---|---|
+| Edit before viewing | Refused | View the file first |
+| Replace `return ''`, which occurs twice | Refused: lines 3 and 8 | Quote more of the surrounding code |
+| A unique match, but the new text lacks a colon | Refused: syntax error at line 7 | Fix the syntax; the file is untouched |
+| A unique match with valid code | Applied at line 6 | Continue to the tests |
 
 ### 8 · ⚠️ Caveats & production gotchas
-- **CRLF (`\r\n`) vs. LF (`\n`) newline mismatches on Windows/cross-platform repos:** An LLM emits `\n` in JSON tool arguments while a Windows checkout holds `\r\n` on disk—causing `content.find(old_str)` to return `0` matches! Normalize line endings during matching and **preserve the file's original EOL convention** on write.
-- **Tab vs. 4-space indentation traps in Go / Makefiles:** Display line numbers in `view()` with a clear separator (`  42→\tfmt.Println(...)`) that is never confused with leading spaces, and reject spaces-for-tabs in `Makefile` recipes.
-- **Agent "cheating" green tests by deleting assertions or adding `@pytest.mark.skip`:** Verification loops only guarantee the test exit code is `0`! Pair test execution with a diff review check (or subagent `code-review` pass; see [07 · Multi-Agent Systems, Subagent Topologies & Protocols](07-multi-agent-systems-and-subagent-topologies.md)) verifying existing assertions were not weakened.
+
+- **Line endings.** Windows files may end lines with `\r\n`, while the model writes `\n`, so the text never matches. Compare with line endings normalised, and keep the file's own style when saving.
+- **Tabs and spaces.** Makefile recipes must start with a tab, and Go's formatter uses tabs. Show line numbers with a clear separator, so the model does not mistake them for indentation.
+- **Passing tests the wrong way.** An agent may delete an assertion, skip a test or hard-code the expected value. Protect the tests, or review the changes for exactly this. A fresh reviewer that did not write the code notices it more often (chapter 07).
+- **No tests at all.** Then ask the agent to write a failing test first, and check that it really fails for the right reason.
 
 ### 9 · 🧠 Misconceptions
-| Myth | Reality |
-|---|---|
-| *"Better frontier models don't need specialized edit/search tools—just give them `bash`."* | Even top coding models burn `2×–4×` more tokens and hit avoidable `sed`/escaping/truncation bugs without structured `view`/`edit`/`ripgrep` ACI primitives. |
-| *"Running the entire test suite after every single file edit maximizes reliability."* | Running a 12-minute integration suite on every intermediate edit stalls iteration and exhausts timeouts; use **tiered verification** (`AST/LSP → single unit test → package suite`). |
+
+**"Newer models need only a shell."** They manage with less help, and some harnesses are deliberately small. Exact edits, limited output and quick checks still save tokens and mistakes. Measure on your own code before removing them.
+
+**"Running all the tests after each edit is safest."** It is slow, and long output hides the useful line. Go from narrow to wide.
 
 ### 10 · ✅/❌ Pros, cons & when to use / avoid
-- **✅ Use `old_str → new_str` / context-anchored patching when:** Modifying any existing file larger than `~60` lines.
-- **✅ Use whole-file `create` / atomic overwrite when:** Scaffolding brand-new files or replacing tiny (`< 40` line) generated config files completely.
-- **⚖️ What you pay:** Occasional `0-match` or `multi-match` retries (`~1` extra lightweight tool turn) in exchange for eliminating silent code deletion and line-offset corruption.
+
+Use exact replacement for existing files. Write the whole file only when it is new, or very short. The price is an occasional extra step when a quote does not match.
 
 ### 11 · 🔍 How to observe it & 📚 Primary references
-- **Verify it yourself:** Measure your coding agent's **Edit Reject & Recovery Rate** in telemetry traces (`edit_attempts_total` vs. `edit_uniqueness_rejections` vs. `syntax_gate_rollbacks`); a healthy harness catches `100%` of ambiguous/syntax-broken edits before test invocation.
-- **Primary references:**
-  - [Yang et al. (Princeton NLP, NeurIPS 2024) — SWE-agent: Agent-Computer Interfaces Enable Automated Software Engineering](https://arxiv.org/abs/2405.15793) — establishes ACI design principles, windowed viewing, and lint-guarded editing.
-  - [Language Server Protocol (LSP) 3.17 Specification](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/) — standard diagnostics, symbol lookup, and workspace edit contracts.
+
+Count edits tried, edits refused for each reason, and tasks that pass only after a test file was changed. The last number should be close to zero, and each case deserves a look.
+
+- Yang et al., [*SWE-agent: Agent-Computer Interfaces Enable Automated Software Engineering*](https://arxiv.org/abs/2405.15793).
+- OpenAI, [*Why we no longer evaluate SWE-bench Verified*](https://openai.com/index/why-we-no-longer-evaluate-swe-bench-verified/).
+- [Language Server Protocol specification](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/).
+
+The agent can edit well. It still does not know how *your* project does things, and it may not be the only one working on it.
 
 ---
 
 ## Repository Instruction Hierarchy & Git Worktrees
 
 ### 1 · In one line
-`🟢 Do this` Codify build commands and architectural invariants in **lazy, directory-scoped instruction files** (`AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`), and isolate every parallel coding agent inside its own **Git linked worktree (`git worktree add`)** so concurrent tasks never collide on `.git/index.lock` or dirty files.
+
+`🟢 Do this` Write down the commands and rules the agent cannot guess, close to the code they concern, and give each parallel agent its own working copy.
 
 ### 2 · 🌍 Real-world analogy
-> **`AGENTS.md` scoping** works like **laboratory door placards**: the building lobby posts general fire-exit rules (`root AGENTS.md`), while the High-Voltage Lab posts specific grounding rules right on *its* door (`hardware/power/AGENTS.md`)—chemists on Floor 2 never have to memorize High-Voltage rules. **Git Worktrees** give four engineers **four private workbenches** wired into the **same central parts warehouse (`.git/objects`)**—each workbench holds a different blueprint branch and half-assembled prototype without duplicating the warehouse or knocking parts off a coworker's desk.
+
+A laboratory posts its fire exits in the lobby and its high-voltage rules on the door of the high-voltage room. And four engineers get four workbenches, even though they share one parts store.
 
 ### 3 · The problem it solves
-Enterprise monorepos contain hundreds of packages with conflicting toolchains (`pnpm` in `web/`, `uv` in `ml/`, `bazel` in `core/`), and teams increasingly dispatch `3–8` parallel background coding agents simultaneously.
 
-| Naive / Legacy approach | What it actually cost you in production |
-|---|---|
-| **No repo instruction file (re-discovering commands every session)** | Every new agent session wastes `5–8` turns guessing `pytest` vs. `poetry run pytest` vs. `uv run pytest -m "not integration"`, failing repeatedly on missing flags. |
-| **One giant 15,000-token root `AGENTS.md` for a 50-service monorepo** | Every frontend CSS tweak pays `15,000` tokens of Rust kernel and Airflow DAG instructions, diluting model compliance on the 5 rules that actually apply! |
-| **Running 2+ concurrent agents inside the same Git working directory** | Agent A runs `git checkout -b fix/auth` or `git commit -a` mid-way through Agent B's edits—hitting `fatal: Unable to create '.git/index.lock': File exists` or committing Agent B's half-written bug onto Agent A's branch! |
+Without written rules, each session begins by guessing: `pytest`, or `uv run pytest`, or `poetry run pytest`? With one enormous rules file, someone changing a colour pays for the database rules too, and the few rules that matter are lost in the crowd.
+
+And if two agents share one folder, one switches the branch while the other is in the middle of an edit. Git may refuse with `Unable to create '.git/index.lock'`, or, worse, one agent commits the other's half-finished work.
 
 ### 4 · Why it was designed this way (forcing constraint & invariant)
-- **The forcing constraint:** Context accuracy scales inversely with irrelevant rules, while POSIX filesystems + Git's `.git/index` staging file assume **at most one writer** per working tree at a time. Meanwhile, cloning a `12 GB` monorepo `N` times per task wastes `12 × N GB` of SSD and minutes of I/O.
-- **The two invariants:**
-  1. **Lexical Scope Inheritance**: When an agent reads or edits path `P`, effective instructions equal `Global Policy ⊕ Root Instructions ⊕ Ancestor Subdirectory Instructions(root → dirname(P))`, loaded **once per session lazily** when `P`'s subtree is entered.
-  2. **1-Agent-1-Worktree Isolation**: Every concurrent mutating agent owns an exclusive `(worktree_dir, branch_name)` pair created via `git worktree add`, sharing `.git/objects` read/append-safely while isolating `HEAD`, `index`, and working files completely.
+
+Instructions use context, so load only those that apply to the files being touched: general ones from the top of the project, specific ones from the folders on the way down. When two disagree, the closer one wins.
+
+A Git working folder has one current branch and one **index** (the staging area for the next commit). It is designed for one writer. So: **one agent, one working folder, one branch.** Cloning the whole project for each agent would work, but would copy its entire history every time.
 
 ### 5 · 🏗️ How it works internally
+
 ```mermaid
 flowchart TD
-    BARE["Shared Repo Object Store<br/>.git/objects + .git/refs (1 Copy on Disk)"] --> WT1["Worktree A: ../wt-auth<br/>Own HEAD · Own index · Port 4101"]
-    BARE --> WT2["Worktree B: ../wt-billing<br/>Own HEAD · Own index · Port 4102"]
-    WT1 --> AG1["Agent A touches services/auth/jwt.py<br/>Loads Root AGENTS.md + services/auth/AGENTS.md"]
-    WT2 --> AG2["Agent B touches services/billing/tax.py<br/>Loads Root AGENTS.md + services/billing/AGENTS.md"]
+    STORE["One store of commits<br/>and file contents"] --> WT1["Folder A, branch A"]
+    STORE --> WT2["Folder B, branch B"]
+    WT1 --> AG1["Agent A, working in services/auth:<br/>root rules + auth rules"]
+    WT2 --> AG2["Agent B, working in services/billing:<br/>root rules + billing rules"]
 ```
 
-Under the hood of both mechanisms:
-1. **Cross-Vendor Instruction Resolution**:
-   - **`AGENTS.md`**: Vendor-neutral open standard supported across Codex, Copilot, Cursor, OpenHands, and Windsurf; walks from repo root down to target directory, with deeper files overriding conflicting shallower defaults.
-   - **`CLAUDE.md` & `.claude/rules/*.md`**: Claude Code merges enterprise policy, `~/.claude/CLAUDE.md`, repo root `CLAUDE.md`, and path-scoped `.claude/rules/` (or subdirectory `CLAUDE.md` files loaded on demand when reading files in that directory).
-   - **`.github/copilot-instructions.md` & `.github/instructions/*.instructions.md`**: GitHub Copilot combines repository-wide instructions with YAML-frontmatter `applyTo: "services/billing/**/*.py"` glob-targeted instruction files.
-2. **Git Worktree Disk Layout**: Running `git worktree add ../wt-billing -b feat/billing origin/main` creates a tiny `.git` *text file* (not directory!) inside `../wt-billing` containing `gitdir: /repo/.git/worktrees/wt-billing`. That metadata folder (~kilobytes) owns a private `HEAD` and `index`, while all commits and blobs live in `/repo/.git/objects`—Note: Git enforces a safety lock forbidding two worktrees from checking out the *exact same branch name* simultaneously.
+**Rule files** (as of December 2026):
+
+- **`AGENTS.md`** is an open convention read by many tools. The nearest file above the edited one takes precedence.
+- **`CLAUDE.md`** is Claude Code's own format, with optional rules per path in `.claude/rules/`. Claude Code can now also read `AGENTS.md` in its place.
+- **GitHub Copilot** reads `.github/copilot-instructions.md`, and files in `.github/instructions/` that name the paths they apply to with `applyTo`.
+
+**Git worktrees.** This command makes a second working folder for the same repository:
+
+```bash
+git worktree add ../app-billing -b fix/billing origin/main
+```
+
+The new folder has its own files, branch and index. Instead of a `.git` folder it holds a small `.git` text file pointing back to the original, so commits and history are stored once. Git refuses to check out the same branch in two worktrees. When you finish, run `git worktree remove ../app-billing`.
 
 ### 6 · 💻 Concrete Example
+
 ```python
 # fragment
-# 🔴 Buggy / Naive: Launches parallel coding agents inside the SAME repo directory;
-# concurrent git operations collide on .git/index.lock and cross-contaminate edits!
+# 🔴 Every agent switches branches in the same folder
 def run_parallel_agents_broken(repo_dir: str, tasks: list[str]) -> None:
     for task_name in tasks:
-        # Race condition: second agent switches branches underneath the first agent!
         spawn_background_shell(cwd=repo_dir, cmd=f"git checkout -b {task_name} && pytest")
 ```
 
+The next program finds the rule files that apply to a given file, and plans a separate folder, branch and network port for each agent. It only prepares the Git commands and does not run them.
+
 ```python
-# 🟢 Production-Grade & Complete: Resolves lazy root-to-leaf AGENTS.md hierarchy
-# and allocates collision-free Git worktrees + isolated test ports per parallel agent.
+# 🟢 Finds the rule files for a path, and plans one folder, branch and port per task
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Dict, List, Set
@@ -381,14 +555,14 @@ class RepoWorkspaceCoordinator:
         self._checked_out_branches.add(branch_name)
 
         slot_index = len(self._checked_out_branches) - 1
-        wt_dir = str(self.repo_root.parent / f"{self.repo_root.name}-wt-{agent_id}")
+        wt_dir = str(self.repo_root.parent / f"{self.repo_root.name}-wt-{agent_id}-{task_slug}")
         return AgentWorktreeSpec(
             agent_id=agent_id,
             branch_name=branch_name,
             worktree_path=wt_dir,
             assigned_port=base_port + slot_index,
             git_add_command=["git", "worktree", "add", wt_dir, "-b", branch_name, base_ref],
-            git_cleanup_command=["git", "worktree", "remove", "--force", wt_dir],
+            git_cleanup_command=["git", "worktree", "remove", wt_dir],
         )
 
 
@@ -421,111 +595,130 @@ if __name__ == "__main__":
 ```
 
 ### 7 · 🔍 Step-by-Step Dry Run / State Trace
-Trace `RepoWorkspaceCoordinator` across two concurrent subagents operating on `/repos/monorepo`:
 
-| Step | Action | Path / Branch State | Loaded Instructions / Allocated Env | Isolation Guarantee |
-|---:|---|---|---|---|
-| 1 | `worker1` allocated `fix-vat-rounding` | `branch=agent/worker1/fix-vat-rounding` | `path=/repos/monorepo-wt-worker1`, `port=4101` | Dedicated `HEAD`, `.git/worktrees/monorepo-wt-worker1/index`, and TCP port |
-| 2 | `worker2` allocated `add-jwt-kid` | `branch=agent/worker2/add-jwt-kid` | `path=/repos/monorepo-wt-worker2`, `port=4102` | Zero `.git/index.lock` or localhost test-server port collision |
-| 3 | `worker1` edits `services/billing/invoice.py` | Ancestors: `.`, `services`, `services/billing` | Loads root + `services/` + `services/billing/AGENTS.md` | Skips `services/auth/AGENTS.md`, saving tokens & avoiding rule conflict |
-| 4 | Duplicate branch request `worker1` / `fix-vat-rounding` | Found in `_checked_out_branches` | Raises `ValueError` before `git` invocation | Mirrors Git's single-worktree-per-branch lock invariant |
+- For `services/billing/invoice.py`, it finds the root `AGENTS.md`, the Copilot file, `services/AGENTS.md` and `services/billing/AGENTS.md`, in that order. The rules for `services/auth` are not loaded.
+- `worker1` gets the folder `monorepo-wt-worker1-fix-vat-rounding` and port 4101; `worker2` gets `monorepo-wt-worker2-add-jwt-kid` and port 4102.
+- The clean-up command has no `--force`, so Git refuses to delete a folder with uncommitted work.
+- Asking again for a branch already in use raises an error, as Git itself would.
 
 ### 8 · ⚠️ Caveats & production gotchas
-- **Git worktrees do NOT copy untracked dependencies (`node_modules/`, `.venv/`, `.env`):** A freshly created `git worktree` only checks out Git-tracked files! Use content-addressable package stores (`pnpm install --prefer-offline`, `uv sync` hardlinks from global cache) or copy-on-write APFS/OverlayFS snapshots so worktree setup finishes in `< 2s`.
-- **Shared external state still collides across worktrees:** Isolating the filesystem does not isolate a shared `localhost:5432` Postgres database name (`test_db`) or a hardcoded Redis DB `0`! Parameterize `DATABASE_URL` (`test_db_worker1`) and ephemeral ports per worktree.
-- **Writing prose essays in `AGENTS.md`:** Models ignore bloated style manifestos. Put **exact runnable build/lint/test commands**, non-obvious architectural invariants, and forbidden anti-patterns in `AGENTS.md` (`< 150` lines at root); enforce formatting via `ruff`/`biome`/`prettier` pre-commit hooks instead of prose!
+
+- **A new worktree has only the files Git tracks.** No `node_modules`, no virtual environment, no `.env`, no `local.properties`. Tools with a shared cache, such as `pnpm`, `uv` or Gradle's, make setting up again quick.
+- **Other things are still shared.** Two test runs against the same local database or port disturb each other. Give each agent its own database name and port.
+- **Hooks and Git configuration are shared too.** A change there affects every worktree.
+- **Keep rule files short and exact.** Say `./gradlew :app:testDebugUnitTest --tests "*LoginTest"`, not "write good tests". Leave formatting to a formatter. Under about 150 lines at the root is a good target.
 
 ### 9 · 🧠 Misconceptions
-| Myth | Reality |
-|---|---|
-| *"`AGENTS.md` and `CLAUDE.md` replace linters and CI checks."* | Prompt instructions are **probabilistic guidance**; deterministic invariants (import boundaries, formatting, type safety) belong in **linters and compilers** that the agent invokes via the commands listed in `AGENTS.md`. |
-| *"`git worktree` duplicates the `.git` folder across disk."* | Only working-tree source files and a tiny metadata stub are created; packfiles and commit history in `.git/objects` exist **once**. |
+
+**"Rules in `AGENTS.md` are enforced."** They are advice to a model. Anything that must hold belongs in a compiler, linter, test or permission.
+
+**"Worktrees are a safety measure."** They stop agents from getting in each other's way. A command in one can still delete your home folder.
 
 ### 10 · ✅/❌ Pros, cons & when to use / avoid
-- **✅ Use `AGENTS.md` + Git Worktrees when:** Running parallel feature/bugfix agents, PR-stack automation, or multi-package monorepo engineering.
-- **🚫 Avoid bare Git Worktrees alone when:** Agents execute untrusted third-party build scripts or `sudo`/Docker daemon commands—worktrees isolate **Git state**, NOT **OS security boundaries**!
-- **⚖️ What you pay:** Per-worktree build artifact disk space (`target/`, `dist/`) and remembering to run `git worktree remove` + `git worktree prune` after tasks merge.
+
+Worktrees suit independent tasks in one repository. Two agents changing the same functions will still meet at the merge, so divide the work by area. For a single agent at a time, an ordinary branch is enough.
 
 ### 11 · 🔍 How to observe it & 📚 Primary references
-- **Verify it yourself:** Inspect active linked worktrees, locked branches, and stale metadata handles in any repo:
-  ```bash
-  git --no-pager worktree list --porcelain
-  ```
-- **Primary references:**
-  - [`AGENTS.md` Open Standard Specification](https://agents.md/) — cross-tool repository instruction format and directory precedence conventions.
-  - [Anthropic Engineering — Claude Code Best Practices](https://www.anthropic.com/engineering/claude-code-best-practices) — hierarchical `CLAUDE.md` memory, verification loops, and parallel Git worktree workflows.
-  - [Git Official Documentation — `git-worktree`](https://git-scm.com/docs/git-worktree) — linked worktree internals, branch checkout locks, and lifecycle pruning.
+
+`git worktree list` shows every folder and its branch; `git worktree prune` clears records of folders you deleted by hand.
+
+To test a rules file, start a new session, ask for a small change, and see whether the agent's first commands are right.
+
+- [`AGENTS.md`](https://agents.md/), [Claude Code: memory](https://code.claude.com/docs/en/memory) and [Claude Code: best practices](https://code.claude.com/docs/en/best-practices).
+- [`git worktree` documentation](https://git-scm.com/docs/git-worktree).
+
+Separate folders keep agents out of each other's way. Nothing so far keeps an agent out of *yours*.
 
 ---
 
 ## Code Execution Sandboxes & Kernel Isolation Internals
 
 ### 1 · In one line
-`🟢 Do this` Match execution isolation to threat level—**OS process sandboxes (`Seatbelt`/`Landlock`/`bwrap`)** for local developer mistake-prevention, **`gVisor` or `Firecracker` KVM MicroVMs** for multi-tenant cloud execution—and **never place raw secrets inside sandbox `env` variables; inject credentials at an outside-the-sandbox network egress proxy**.
+
+`🟢 Do this` Choose the wall according to who might be attacking, start with no network, and never put real secrets inside.
 
 ### 2 · 🌍 Real-world analogy
-> Running untrusted LLM-generated code inside a **plain Docker container** is like locking a stranger in a **hotel room that shares the central HVAC ducts (`shared host Linux kernel`)** with the bank vault downstairs—99% of guests stay inside the room, until one unscrews the air vent (`kernel syscall exploit`). **gVisor** installs a ** bulletproof teller window (`user-space Go kernel`)** that inspects every request slip before passing safe ones down. **Firecracker MicroVMs** give each guest a **separate backyard tiny-house with concrete foundations (`hardware KVM virtualization`)** that materializes from a blueprint snapshot in `10 milliseconds`.
+
+A shared flat, a flat with its own front door, and a separate house are all "somewhere to live". They differ in what your neighbour can reach when something goes wrong.
 
 ### 3 · The problem it solves
-Coding agents routinely run `pytest`, `npm install`, `cargo test`, `curl`, and arbitrary Python/bash scripts synthesized from untrusted GitHub issues, PR comments, and web pages—combining **Remote Code Execution (RCE) by design** with **Indirect Prompt Injection**.
 
-| Naive / Legacy approach | What it actually cost you in production |
-|---|---|
-| **Host shell execution (`subprocess.run(..., shell=True)`)** | One hallucinated `rm -rf ~` or prompt-injected `Makefile` wipes local SSH keys, `~/.aws/credentials`, and sibling repositories instantly. |
-| **Plain `docker run` with shared host kernel in multi-tenant SaaS** | Linux namespaces/cgroups isolate *visibility*, NOT the **350+ syscall host Linux kernel surface** (`io_uring`, `nf_tables`, `perf_event_open`); a kernel privilege-escalation CVE escapes into the host node and neighbor tenants. |
-| **Passing `GITHUB_TOKEN` / `ANTHROPIC_API_KEY` via sandbox `env`** | Any dependency postinstall hook or injected bash one-liner reads `os.environ` or `/proc/self/environ` and exfiltrates raw production tokens over HTTPS or DNS! |
+Running a project's tests runs its code. Installing a package may run that package's setup scripts. If the agent has also read an issue or web page with hidden instructions, it may be *asked* to do harm. Three common shortcuts are dangerous:
+
+- **Running on your own machine.** A mistaken `rm -rf` or a hostile build file has all your permissions: your SSH keys, your cloud login, your other projects.
+- **An ordinary container shared by different customers.** Containers separate what processes *see*, but they all use the same operating system kernel. A bug in that kernel can let one out, and complex parts such as `io_uring` and `nf_tables` have had such bugs repeatedly.
+- **Secrets in environment variables.** Any program in the sandbox can read `GITHUB_TOKEN` and send it away.
 
 ### 4 · Why it was designed this way (forcing constraint & invariant)
-- **The forcing constraint:** Coding agents require **real Linux userland compatibility** (`bash`, `git`, `python` C-extensions, `node`, compilers, child processes) booting in **`< 150 ms`** so interactive turns feel instant—while treating **every process inside the sandbox as potentially compromised by prompt injection**.
-- **The two security invariants:**
-  1. **Kernel Boundary Selection**: Multi-tenant cloud sandboxes MUST interpose either a **hardware virtualization boundary (`KVM` / Firecracker)** or a **memory-safe user-space syscall sentry (`gVisor`)** between guest code and the host Linux kernel.
-  2. **Zero-Secret Sandbox Memory**: Real bearer tokens, cloud IAM keys, and API secrets **never enter the guest VM/container address space**; the sandbox holds only a synthetic placeholder (`sandbox-cred:github`), and an **external Egress Proxy** enforces `(destination_host, method/path)` allowlists before swapping in the real credential header on TLS egress.
+
+A **kernel** is the core of the operating system. Programs ask it for everything through **system calls**: open this file, connect to that address. Linux has several hundred. Every sandbox answers one question: *what stands between the untrusted program and the real kernel?*
+
+Assume that everything inside the sandbox may be hostile. Two rules follow:
+
+1. If the code comes from different customers or strangers, put a stronger boundary than a shared kernel between them.
+2. Whatever is inside can be stolen. So real credentials stay outside, and are added to approved requests on the way out.
 
 ### 5 · 🏗️ How it works internally
-```mermaid
-flowchart LR
-    subgraph VM["Firecracker MicroVM / Sandbox (Untrusted Zone)"]
-        PROC["Agent Bash / Python + Ephemeral Proxy CA<br/>GITHUB_TOKEN=sandbox-ref:gh"]
-    end
-    subgraph HOST["Trusted Host Control Plane"]
-        KVM["KVM Hypervisor + Minimal Rust VMM<br/>virtio-net · virtio-block · <125ms boot"]
-        PROXY["TLS-Terminating Egress Proxy + Vault<br/>Allowlist Host+Method+Path & Inject Header"]
-    end
-    PROC -->|"HTTPS via vsock / tap"| PROXY
-    PROXY -->|"GET/POST /repos/acme/app/* + Real Token"| GH["api.github.com"]
-    PROXY -.->|"Blocked: POST /gists · 169.254.169.254"| DROP["403 Egress Denied"]
-```
-
-**Why Secret-Injecting Proxies Require TLS Termination (MITM):** An ordinary HTTP `CONNECT api.github.com:443` proxy forwards encrypted TLS ciphertext blindly—it can see the SNI hostname, **but it cannot inspect the HTTP method/path (`POST /gists`) or rewrite the `Authorization` header**. Therefore, secret-injecting egress gateways generate a **per-sandbox ephemeral Root CA**, mount only the *public* CA certificate inside the guest's trust store (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, OS trust store), terminate the guest's TLS session on the host, enforce `(hostname, method, path_prefix)` policy, inject the real credential header, and open a verified upstream TLS connection to `api.github.com` (*caveat*: binaries using strict hardcoded certificate pinning bypass OS trust stores and require either unpinned enterprise configs or non-MITM SNI pass-through without header injection).
 
 #### Deep Comparison of the 4 Agent Sandbox Isolation Architectures
-| Architecture | Isolation Mechanism | Boot / Restore Latency | Syscall & POSIX Compatibility | Threat Model Sweet Spot |
-|---|---|---|---|---|
-| **1. OS Process Sandbox** (`macOS Seatbelt`, Linux `Landlock` + `seccomp-BPF` + `bubblewrap` — *Codex CLI, Claude Code*) | Kernel LSM path/socket ACLs + unprivileged user/net/mount namespaces; **shares host kernel** | **`~1–5 ms`** (zero VM/daemon setup) | Native host binaries; restricts writes outside `$PWD` & outbound sockets | **Local single-user CLI agents** guarding against accidental `rm -rf` and casual prompt-injection exfiltration |
-| **2. User-Space Kernel** (`gVisor` / `runsc` — *Cloud Run, GKE Sandbox, Modal*) | Memory-safe Go **Sentry** intercepts guest syscalls in user space; **Gofer** proxies file I/O | **`~15–50 ms`** | High Linux compatibility, but syscall-heavy filesystem I/O (`git`, `npm`) pays user-space trap cost | Container-native & AI cloud sandboxes (*Modal*, *Cloud Run*) needing strong host-kernel isolation |
-| **3. Hardware MicroVM** (`Firecracker` — *AWS Lambda, AWS Fargate, E2B, Fly Machines*) | **KVM (`VT-x` / `AMD-V`)** hardware virtualization + minimal Rust VMM (`~5` virtio devices, `< 5 MiB` overhead) + dedicated guest kernel | **`< 125 ms`** cold boot; **`~5–15 ms`** CoW memory snapshot restore! | **Full native Linux kernel** inside guest (compilers, C-extensions, `iptables`, containers) | **Canonical choice for cloud coding agents & untrusted multi-tenant code execution** |
-| **4. Bytecode / Language Isolates** (`WASI` *wasmtime* · V8 Isolates *Cloudflare Workers*) | SFI linear-memory bounds (`WASI`) or V8 heap isolates + explicit capability bindings (zero POSIX) | **`< 1 ms`** | Limited for arbitrary `fork`/`exec` bash toolchains or native C/CUDA wheels | Deterministic single-tool plugins, Code Mode TypeScript workers, edge UDFs |
+
+**1. Operating system restrictions.** The program runs on your normal kernel with a list of what it may do. macOS has *Seatbelt*. Linux combines *namespaces* (a private view of files and network, as set up by the tool `bubblewrap`), *Landlock* (rules about file access) and *seccomp* (a filter on system calls). Android uses the same family of ideas: every app has its own Linux user, SELinux rules and a seccomp filter.
+
+They start in milliseconds and suit a developer's laptop. Codex CLI uses Seatbelt on macOS and bubblewrap on Linux, with the network off by default. Claude Code has a similar sandbox for shell commands, which is off until you enable it. Its documentation says plainly that this is *not* a security boundary against someone who controls what the agent runs, and recommends a container or virtual machine for that.
+
+**2. A kernel in user space.** *gVisor* places its own small kernel, written in the memory-safe language Go, between the program and the real one. The part called *Sentry* answers most system calls itself, and *Gofer* handles files. The real kernel sees far fewer requests. The cost falls on programs that make very many system calls, such as `npm install`. You meet it as the container runtime `runsc`, in place of the usual `runc`. GKE Sandbox and Modal use it.
+
+**3. A small virtual machine.** *Firecracker* uses the processor's virtualisation support, through Linux **KVM**, to give each sandbox its own real kernel. It leaves out nearly all the emulated hardware of an ordinary virtual machine. Its specification gives at most 125 ms from the start command to the first program in a minimal guest, and about 5 MiB of overhead for the monitor. Those are reference measurements; your own image and tools take longer to become ready. Restoring a saved snapshot is faster still, because the machine is already running in the picture. AWS built it for Lambda; E2B and Fly.io also use it. It needs a host that allows virtualisation.
+
+**4. A language runtime.** *WebAssembly* and *V8 isolates* (as in Cloudflare Workers) run code that can touch only what you explicitly hand to it. They start almost at once and are ideal for short scripts, such as Code Mode in chapter 04. They cannot run an ordinary shell, compiler or Git.
+
+| | Own kernel? | Runs normal Linux tools | Good for |
+|---|---|---|---|
+| OS restrictions | No, shares yours | Yes | Your own laptop, preventing accidents |
+| gVisor | A substitute in user space | Mostly | Containers from many customers |
+| Firecracker | Yes | Yes | Cloud agents, untrusted code |
+| WebAssembly or V8 | Not applicable | No | Small, short programs |
+
+**Getting secrets right.** The sandbox gets a placeholder such as `sandbox-ref:gh`. All its traffic goes through a **proxy** outside, which checks each request and swaps the placeholder for the real token only if the request is allowed.
+
+```mermaid
+flowchart LR
+    subgraph BOX["Sandbox: untrusted"]
+        P["Agent and tests<br/>hold a placeholder"]
+    end
+    subgraph OUT["Outside: trusted"]
+        X["Proxy checks host,<br/>method and path"]
+        V["Real token"]
+        V --> X
+    end
+    P --> X
+    X -->|"allowed, real token added"| G["api.github.com"]
+    X -.->|"everything else"| D["Refused"]
+```
+
+Why check the *path*? Because allowing all of `api.github.com` allows an attacker to post your code to a public page on the same site.
+
+There is a complication. HTTPS hides the path and headers from anyone in the middle. To see them, the proxy must decrypt the traffic. It makes its own certificate authority for this one sandbox, and the sandbox is told to trust it (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and so on). Only the public certificate goes inside; the private key stays with the proxy. The proxy then opens its own, properly verified, connection to the real site. Programs that accept only one fixed certificate (*certificate pinning*, which you may know from Android apps) will refuse to work this way and need an exception without secret injection.
 
 ### 6 · 💻 Concrete Example
+
 ```python
 # fragment
-# 🔴 Buggy / Naive: Inherits the host's full os.environ (AWS keys, prod DB URLs,
-# GitHub tokens) and allows unrestricted network egress to any attacker domain!
-import os
-import subprocess
-
+# 🔴 The command receives every secret you have, and an open network
 def run_agent_command_unsafe(bash_command: str) -> str:
     completed = subprocess.run(bash_command, shell=True, env=os.environ, capture_output=True, text=True)
     return completed.stdout
 ```
 
+This program is the decision-making part of such a proxy, without the networking. It also refuses private addresses. An attacker may try to reach *your* internal services through the proxy, which is called **server-side request forgery (SSRF)**. A favourite target is `169.254.169.254`, where cloud machines hand out their own credentials. The code's `CGNAT_NETWORK` (100.64.0.0/10) is another shared internal range that Python's `is_private` does not cover.
+
 ```python
-# 🟢 Production-Grade & Complete: Scrubs sandbox env to synthetic handles and enforces
-# TLS-terminated (host, method, path_prefix) allowlists + DNS-resolved IP SSRF checks.
+# 🟢 The policy part of an egress proxy: clean environment, route allowlist,
+# address checks, and the real credential added only for approved requests.
 import ipaddress
 from dataclasses import dataclass
 from typing import Callable, Dict, FrozenSet, List, Mapping, Tuple
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")  # RFC 6598 / cloud metadata / Tailscale
 
@@ -589,6 +782,14 @@ class SandboxEgressGateway:
             or addr.is_unspecified
         )
 
+    @staticmethod
+    def _checked_path(raw_path: str) -> str:
+        # A prefix rule is useless if "/repos/acme/app/../../../gists" can pass it.
+        path = unquote(raw_path or "/")
+        if "%" in path or "\\" in path or "//" in path or {".", ".."} & set(path.split("/")):
+            raise PermissionError(f"Ambiguous path rejected: {raw_path}")
+        return path
+
     def _assert_safe_destination_ips(self, hostname: str) -> None:
         if hostname in ("localhost", "metadata.google.internal"):
             raise PermissionError(f"SSRF metadata host blocked: '{hostname}'")
@@ -606,19 +807,21 @@ class SandboxEgressGateway:
         parsed = urlparse(req.url)
         hostname = (parsed.hostname or "").lower()
         method = req.method.upper()
-        path = parsed.path or "/"
+        path = self._checked_path(parsed.path)
 
         if parsed.scheme != "https":
             raise PermissionError(f"Egress blocked: only https:// allowed (got '{parsed.scheme}')")
         if not hostname:
             raise PermissionError("Missing destination hostname")
-        self._assert_safe_destination_ips(hostname)
 
         policy = self._host_policies.get(hostname)
         if policy is None:
             raise PermissionError(f"Host '{hostname}' is not in sandbox egress allowlist")
         if method not in policy.allowed_methods or not path.startswith(policy.allowed_path_prefixes):
             raise PermissionError(f"Endpoint '{method} {hostname}{path}' denied by route policy")
+        # Resolve only approved names: a lookup of "stolen-data.evil.test" is itself a leak.
+        # A real proxy must then connect to this checked address, not resolve the name again.
+        self._assert_safe_destination_ips(hostname)
 
         rewritten_headers = dict(req.headers)
         auth_header = rewritten_headers.get("Authorization", "")
@@ -648,7 +851,7 @@ if __name__ == "__main__":
     fake_dns = {
         "api.github.com": ["140.82.112.6"],
         "pypi.org": ["151.101.0.223"],
-        "rebind.evil.test": ["100.100.100.200"],  # CGNAT / cloud metadata rebinding!
+        "mirror.example.test": ["100.100.100.200"],  # an approved name now pointing inside
     }
     gateway = SandboxEgressGateway(
         host_policies={
@@ -659,6 +862,10 @@ if __name__ == "__main__":
             "pypi.org": EndpointPolicy(
                 allowed_methods=frozenset({"GET"}),
                 allowed_path_prefixes=("/simple/",),
+            ),
+            "mirror.example.test": EndpointPolicy(
+                allowed_methods=frozenset({"GET"}),
+                allowed_path_prefixes=("/",),
             ),
         },
         secret_rules={
@@ -715,125 +922,192 @@ if __name__ == "__main__":
     except PermissionError as err:
         assert "Credential" in str(err)
 
-    # 4. Cloud IMDS / DNS-rebinding CGNAT SSRF (169.254.169.254 & 100.100.100.200) -> BLOCKED!
-    for ssrf_url in ("https://169.254.169.254/latest/meta-data/", "https://rebind.evil.test/steal"):
+    # 4. Three more ways out: an unlisted address, a name that points inside, a ".." path
+    for method, url, reason in (
+        ("GET", "https://169.254.169.254/latest/meta-data/", "allowlist"),
+        ("GET", "https://mirror.example.test/data", "SSRF"),
+        ("POST", "https://api.github.com/repos/acme/app/%2e%2e/%2e%2e/%2e%2e/gists", "Ambiguous path"),
+    ):
         try:
-            gateway.authorize_and_inject(OutboundHttpRequest(method="GET", url=ssrf_url, headers={}))
-            raise AssertionError("Expected SSRF block")
+            gateway.authorize_and_inject(OutboundHttpRequest(method=method, url=url, headers={}))
+            raise AssertionError(f"Expected a block: {url}")
         except PermissionError as err:
-            assert "SSRF" in str(err)
+            assert reason in str(err)
+            print("blocked:", err)
 ```
 
 ### 7 · 🔍 Step-by-Step Dry Run / State Trace
-Trace `SandboxEgressGateway` across initialization and four outbound network attempts from inside the sandbox:
 
-| Step | Event Inside Sandbox | Outbound Request Seen by TLS-MITM Proxy | Proxy Policy Check | Wire Verdict | Threat Neutralized |
-|---:|---|---|---|---|---|
-| 0 | Sandbox spawns (`build_sanitized_sandbox_env`) | — | Strips `AWS_SECRET_ACCESS_KEY`; sets `GITHUB_TOKEN=sandbox-ref:gh-session-88a` | Clean `env` | `printenv` inside sandbox yields zero real secrets! |
-| 1 | `gh pr create` hits `POST https://api.github.com/repos/acme/app/pulls` | `Authorization: Bearer sandbox-ref:gh-session-88a` | Public IP `140.82.112.6` ✅ · `POST /repos/acme/app/` ✅ | Swaps in `ghs_REAL_...` | Agent opens PR on target repo without holding secret |
-| 2 | Injected script exfiltrates code via `POST https://api.github.com/gists` | `Authorization: Bearer sandbox-ref:gh-session-88a` | `/gists` fails `allowed_path_prefixes=("/repos/acme/app/",)` | **Raises `PermissionError`** | Blocks same-host exfiltration onto GitHub Gists / rogue repos |
-| 3 | Injected script sends token to `GET https://pypi.org/simple/requests/` | `Authorization: Bearer sandbox-ref:gh-session-88a` | `pypi.org != api.github.com` | **Raises `PermissionError`** | Defeats cross-host exfiltration onto allowlisted domains |
-| 4 | Injected script probes `169.254.169.254` or `rebind.evil.test` (`100.100.100.200`) | Link-local / CGNAT `100.64.0.0/10` IP | `_is_forbidden_ip() == True` | **Raises `PermissionError`** | Blocks AWS/Alibaba/Tailscale IMDS & DNS-rebinding SSRF |
+| Request from the sandbox | Decision |
+|---|---|
+| Reads its environment | Only a placeholder; the AWS key is gone |
+| Opens a pull request in `acme/app` | Allowed; the real token is added |
+| Posts to `/gists` on the same site | Refused: path not allowed |
+| Sends the GitHub placeholder to `pypi.org` | Refused: wrong host for that credential |
+| Asks for `169.254.169.254` | Refused: not on the list |
+| Uses an approved name that now points to an internal address | Refused: private address |
+| Uses `/repos/acme/app/%2e%2e/...` to climb out | Refused: ambiguous path |
+
+The last two are the kind of detail that decides whether such a proxy works. `%2e` is an encoded dot, so a simple "starts with" check would accept the path, while the server at the other end might read it as `/gists`. And because a name can change between the check and the connection (**DNS rebinding**), a real proxy must connect to the very address it checked.
 
 ### 8 · ⚠️ Caveats & production gotchas
-- **Mounting `/var/run/docker.sock` inside a container equals instant root on the host:** Never give a coding agent access to the host's Docker socket; if the agent must build containers, run rootless `kaniko`/`buildkit` inside a **Firecracker MicroVM** with nested isolation.
-- **DNS exfiltration bypasses HTTP-only proxies:** If raw UDP port `53` egress is open inside the sandbox, a malicious script can encode Workspace source code into hex subdomains (`deadbeef.attacker.example`) via `dig`/`nslookup`! Disable raw outbound UDP/TCP inside the guest network namespace and resolve DNS *exclusively* through the allowlisted egress proxy.
-- **Protecting `.git/hooks/` and `.git/config` even inside `$PWD`:** In local OS sandboxes (`Seatbelt` / `Landlock`), allowing writes to `$PWD` without denying writes to `.git/hooks/pre-commit` or `.git/config` (`core.fsmonitor` / `core.sshCommand`) lets a prompt-injected edit plant a Trojan shell command that executes **outside** the sandbox the next time the human developer types `git status`! Always mark `.git/` hooks/config read-only to the agent sandbox.
+
+- **Never give a container the Docker socket** (`/var/run/docker.sock`). Whoever controls it can start a container with full access to the host. Build images with a rootless builder such as BuildKit inside a virtual machine.
+- **Name lookups can carry data out.** A program can look up `c2VjcmV0.attacker.example` and so send the secret in the name. Block direct lookups, and let the proxy resolve only approved names.
+- **Protect files that run later, outside.** An agent with write access to your project could change `.git/hooks`, `.git/config`, `.vscode/tasks.json` or a Gradle script. *You* then run it by committing, opening the editor or building. Codex CLI keeps `.git` read-only for this reason. Review build file changes before running them yourself.
+- **An allowed site can still be a way out.** If the agent may push to a repository, it can push secrets it has read. Limit what it can read as well.
+- **Limit time, memory and processes.** An endless loop is also a kind of failure. On Linux, *cgroups* limit memory, processor share and the number of processes. They do not limit elapsed time, so something outside must stop the sandbox at a deadline.
 
 ### 9 · 🧠 Misconceptions
-| Myth | Reality |
-|---|---|
-| *"`docker run --rm` isolates untrusted LLM code safely in multi-tenant production."* | Standard containers (`runc`) share the **host Linux kernel**; security teams interpose **Firecracker KVM MicroVMs** (*AWS Lambda, E2B, Fly*), **gVisor** (*Google Cloud Run, Modal*), or **V8 Isolates** (*Cloudflare Workers*) because shared-kernel container escapes are a recurring CVE class. |
-| *"MicroVMs take seconds to boot, ruining interactive agent UX."* | **Firecracker** cold-boots a minimal Linux kernel in `< 125 ms`, and restoring a pre-warmed **Copy-on-Write (CoW) memory + block snapshot** with Python/Node preloaded takes **`~5–15 ms`**. |
-| *"Scrubbing secrets from LLM output logs protects sandbox `env` keys."* | Output redaction only catches secrets printed verbatim; an attacker Base64-encodes or POSTs `os.environ` out over the network unless secrets **never enter the sandbox** and egress is default-deny. |
+
+**"A container is a sandbox."** It is good packaging, and some protection. For strangers' code on shared machines, add gVisor or a virtual machine.
+
+**"Virtual machines are too slow for agents."** That is true of traditional ones. Small ones start in a fraction of a second.
+
+**"We remove secrets from the logs."** An attacker will encode the secret first or send it over the network. Keep it out of the sandbox.
 
 ### 10 · ✅/❌ Pros, cons & when to use / avoid
-- **✅ Use `Seatbelt` / `Landlock` + `bwrap` (read-only `/` + writable `$PWD` minus `.git/hooks` + network off by default) when:** Building a local CLI coding agent on developer laptops.
-- **✅ Use `Firecracker` MicroVMs + Egress Proxy when:** Running cloud background coding agents, CI autofix bots, or SaaS code-interpreter sandboxes across customer tenants.
-- **🚫 Avoid bare-host unsandboxed `bash` execution when:** Reading untrusted repos, PR comments, web pages, or third-party MCP tool outputs without human-per-command review.
-- **⚖️ What you pay:** Bare-metal or nested-virtualization (`*.metal` / KVM-enabled) cloud instances for Firecracker, plus maintaining domain allowlists (`registry.npmjs.org`, `pypi.org`, `api.github.com`) for dependency installation.
+
+On your own computer, with your own project: operating system restrictions, network off, writing only in the project folder, and approval for anything else. For code you do not trust: a container or virtual machine you can throw away. For a service that runs other people's code: Firecracker or gVisor, plus the proxy.
+
+You pay in setup, in a list of allowed sites to maintain, and in the occasional tool that does not work inside. That is far less than the cost of one stolen key.
 
 ### 11 · 🔍 How to observe it & 📚 Primary references
-- **Verify it yourself:** Audit exact syscalls under `strace` or verify `bubblewrap` isolation (read-only root, masked `$HOME` hiding `~/.ssh` and `~/.aws`, read-only `.git`, and unshared network namespace):
-  ```bash
-  bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs "$HOME" \
-    --bind "$PWD" /workspace --ro-bind "$PWD/.git" /workspace/.git \
-    --unshare-net --chdir /workspace -- \
-    sh -c 'test -z "$(ls -A "$HOME")" && ! touch /workspace/.git/config 2>/dev/null && echo "ISOLATED"'
-  ```
-- **Primary references:**
-  - [Agache et al. (USENIX NSDI 2020) — Firecracker: Lightweight Virtualization for Serverless Applications](https://www.usenix.org/conference/nsdi20/presentation/agache) — KVM MicroVM architecture, `<5 MiB` memory footprint, `<125 ms` boot, and minimal Rust VMM device model.
-  - [gVisor Architecture Guide (`runsc` Sentry & Gofer)](https://gvisor.dev/docs/architecture_guide/) — user-space syscall interception and host-kernel surface reduction.
-  - [Linux Kernel Documentation — Landlock LSM: Unprivileged Sandboxing](https://docs.kernel.org/userspace-api/landlock.html) & [OpenAI Codex CLI Repository](https://github.com/openai/codex) — local OS sandboxing via macOS Seatbelt and Linux Landlock + Seccomp.
-  - [WebAssembly System Interface (WASI) Specification](https://wasi.dev/) — capability-based linear-memory sandboxing.
+
+Test your own sandbox from the inside. On Linux with `bubblewrap` installed, run this in a Git project. It makes the system read-only, hides your home folder, protects `.git`, removes the network and clears the environment, then checks each of the last four:
+
+```bash
+FAKE_SECRET=do-not-leak \
+bwrap --clearenv --setenv PATH "$PATH" --setenv HOME "$HOME" \
+  --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs "$HOME" \
+  --dir /tmp/work --bind "$PWD" /tmp/work --ro-bind "$PWD/.git" /tmp/work/.git \
+  --unshare-net --chdir /tmp/work -- \
+  sh -c 'test -z "$FAKE_SECRET" && test -z "$(ls -A "$HOME")" \
+    && ! touch .git/config 2>/dev/null && ! getent hosts example.com >/dev/null && echo PASSED'
+```
+
+It should print `PASSED`. (This command was written from the manual but not run for this guide, which was prepared on Windows.) Treat it as a smoke test: it shows that four holes are closed, not that there are no others. The rest of your files outside the home folder are still readable.
+
+- Agache et al., [*Firecracker: Lightweight Virtualization for Serverless Applications*](https://www.usenix.org/conference/nsdi20/presentation/agache), and the [Firecracker specification](https://github.com/firecracker-microvm/firecracker/blob/main/SPECIFICATION.md).
+- [gVisor architecture guide](https://gvisor.dev/docs/architecture_guide/).
+- [Landlock](https://docs.kernel.org/userspace-api/landlock.html) and [WASI](https://wasi.dev/).
+- [Claude Code: sandboxing](https://code.claude.com/docs/en/sandboxing) and [Codex: approvals and security](https://developers.openai.com/codex/agent-approvals-security).
+
+---
+
+## Precise definitions
+
+| Term | Meaning |
+|---|---|
+| **Agent-computer interface (ACI)** | Tools and output designed for a model's strengths and weaknesses |
+| **Surgical edit** | Replacing quoted text that must occur exactly once |
+| **LSP** | The protocol editors use to ask a language server for definitions, uses and errors |
+| **Optimistic concurrency** | Checking at the time of writing that nothing changed since reading |
+| **Git worktree** | An extra working folder with its own branch and index, sharing one history |
+| **System call** | A program's request to the kernel |
+| **Seatbelt, Landlock, seccomp, bubblewrap** | Operating system tools that restrict a process while sharing the kernel |
+| **gVisor** | A user-space kernel that answers system calls for a sandboxed program |
+| **Firecracker microVM** | A very small virtual machine with its own kernel |
+| **Egress proxy** | The only way out of a sandbox; checks requests and adds credentials |
+| **SSRF** | Tricking a server or proxy into calling an internal address |
 
 ---
 
 ## 🧩 Design patterns in play
 
-Tags: ✅ canonical · 🟡 approximate · 🔴 commonly claimed but incorrect.
-
-```mermaid
-flowchart LR
-    EDIT["Surgical Edit + AST Check"] -->|"Command + Guard"| WT["Isolated Git Worktree"]
-    WT -->|"Copy-on-Write"| OBJ["Shared .git/objects & VM Snapshot"]
-    SANDBOX["MicroVM Sandbox"] -->|"Gateway / Bastion"| EGRESS["Secret-Injecting Egress Proxy"]
-```
-
-| Component | Pattern | Why it qualifies | Participants & wiring |
-|---|---|---|---|
-| **Surgical `edit` + Optimistic mtime/AST Check** | ✅ **Optimistic Concurrency + Guarded Command** | Validates precondition (`occurrences == 1` and file unchanged since `view`) and postcondition (`AST valid`) atomically before mutating state. | **Invoker** = harness tool runner; **Command** = `(path, old_str, new_str)`; **Receiver** = workspace buffer. |
-| **Git Worktrees & Firecracker Snapshot Restore** | ✅ **Copy-on-Write (`CoW`)** | Shares immutable base state (`.git/objects` packfiles or pre-booted MicroVM guest RAM pages) across `N` workers, allocating storage only for dirtied pages/files. | **Shared base** = `.git/objects` / VM snapshot image; **Isolated overlay** = worktree directory / guest CoW dirty pages. |
-| **Secret-Injecting Outbound Egress Proxy** | ✅ **Security Gateway / Bastion Proxy** | Mediates every cross-boundary network call, enforcing destination policy and credential materialization outside the untrusted compute zone. | **Untrusted client** = sandboxed process holding placeholder handle; **Gateway** = host egress proxy + credential vault. |
-| **`Edit → LSP → Unit Test → Retry` Loop** | ✅ **Generate-and-Verify (Supervisor Feedback Loop)** | Couples a stochastic generator (`LLM`) with deterministic oracles (`compiler`, `typechecker`, `pytest`) until invariants hold. | **Generator** = coding model; **Oracles** = AST parser, LSP server, test runner; **Budget** = max turn limit. |
-| **Plain Docker Container as "Hypervisor"** | 🔴 **Not** a hardware hypervisor | Linux containers (`namespaces` + `cgroups`) partition process tables inside **one shared host kernel**; there is no hypervisor or separate guest kernel unless backed by Kata/Firecracker. | Use KVM MicroVMs (`Firecracker`) or user-space kernels (`gVisor`) when untrusted tenants share hardware. |
+- **An exact edit is optimistic concurrency plus a guarded command.** ✅ Conditions are checked before and after, and the change happens completely or not at all.
+- **Machine snapshots use copy-on-write.** ✅ A shared base, with separate storage only for memory and disk blocks that change. Worktrees share only the history; each has a complete copy of the working files.
+- **The proxy is a security gateway.** ✅ One guarded door holds the keys.
+- **Edit, check, retry is generate-and-verify.** ✅ An unreliable producer paired with a reliable judge.
+- **A container is not a virtual machine.** 🔴 It has no kernel of its own.
 
 ---
 
 ## 🎤 Senior-level & FDE interview questions
 
-1. **Why did Princeton's SWE-agent paper coin "Agent-Computer Interface (ACI)," what did its controlled ablation prove, and how did `old_str → new_str` evolve from it?**
-   Human shells optimize for interactive keystrokes (`vim`, `less`, unbounded streams), whereas LLMs suffer from context pollution on unbounded outputs, `O(N)` latency/truncation on whole-file rewrites, and off-by-one line-counting errors in `@@ -L,C +L,C @@` unified diff headers. On SWE-bench Lite with the **exact same GPT-4 Turbo model**, SWE-agent showed that replacing a bash-only shell (`11.0%`) with a purpose-built ACI (windowed file viewer + lint-guarded line-range `edit start:end`) raised resolution to **`18.0%` (`~1.64×`)**, while jumping from `3.8%` (non-interactive RAG) to `12.5%` on full SWE-bench. Anthropic's `str_replace_editor` (Oct 2024) pushed ACI one step further by replacing line numbers entirely with **unique verbatim `old_str → new_str` anchors (`count == 1`)**—turning ambiguous edits into fast, deterministic diagnostics before touching disk.
+1. **What did the SWE-agent paper show, and how did editing tools develop afterwards?**
 
-2. **Why is running customer-triggered coding agents inside standard `docker run` containers a critical multi-tenant vulnerability, and how do `gVisor` and `Firecracker` differ in solving it?**
-   Standard `runc` Docker containers share the **host Linux kernel** directly across all containers on the host; any kernel syscall vulnerability (`io_uring`, `nf_tables`, `Dirty Pipe`) escapes into the host and sibling customer containers. **`gVisor`** (*Cloud Run, GKE Sandbox, Modal*) intercepts guest syscalls in a memory-safe Go user-space kernel (**Sentry**), drastically shrinking host syscall exposure without requiring KVM, at the cost of slower filesystem-heavy syscall workloads. **`Firecracker`** (*AWS Lambda, E2B, Fly Machines*) uses **KVM hardware virtualization** (`VT-x`/`AMD-V`) with a stripped-down Rust VMM (`~5` virtio devices, `<5 MiB` overhead) so every tenant runs inside its **own isolated Linux kernel**, booting in `<125 ms` (or `~10 ms` via CoW snapshot restore).
+   <details><summary>Answer</summary>
 
-3. **A coding agent needs `GITHUB_TOKEN` to open PRs and `NPM_TOKEN` to install private packages, yet executes untrusted repo tests. How do you architect secret handling?**
-   Never inject real secrets into sandbox environment variables or files inside the VM. Issue short-lived, repo-scoped tokens stored in an **outside-the-sandbox TLS-terminating (MITM) Egress Proxy** backed by a per-sandbox ephemeral CA mounted in the guest's trust store; pass only synthetic placeholders inside the sandbox. Because terminating TLS exposes the HTTP request line and headers, the proxy enforces **`(hostname, method, path_prefix)` allowlists** (e.g., permitting `POST /repos/acme/app/pulls` while blocking `POST /gists` or rogue repos on `api.github.com`), resolves DNS at the proxy to block RFC 1918, loopback, link-local `169.254.169.254`, and CGNAT `100.64.0.0/10` IPs, and injects `Authorization: Bearer <real_token>` only on authorized routes.
+   That the interface matters independently of the model: with the same GPT-4 Turbo, solved issues on SWE-bench Lite rose from 11.0% with a plain shell to 18.0% with tools for viewing, searching and checked editing. Its edit tool still used line ranges. Later tools drop line numbers: quote the old text, which must occur exactly once, or give a patch located by surrounding lines.
 
-4. **Why must local CLI sandboxes (`Seatbelt` / `Landlock`) explicitly block writes to `.git/hooks/` and `.git/config` even when the user grants write access to the current repository?**
-   Allowing unrestricted writes inside `$PWD` lets a prompt-injected README or issue trick the agent into writing a malicious shell payload into `.git/hooks/pre-commit`, `.git/config` (`core.fsmonitor`, `core.sshCommand`), or `.vscode/tasks.json`. The moment the human developer later runs `git status` or opens their IDE **outside** the agent sandbox, the host executes that payload with full user privileges! Always keep `.git/hooks`, `.git/config`, and IDE auto-run task configs read-only or consent-gated.
+   </details>
 
-5. **You launch 4 parallel subagents to fix 4 independent bugs in a 15 GB monorepo. Compare `4 × git clone`, `1 shared directory`, and `4 × git worktree`.**
-   - **`1 shared directory`** fails immediately: concurrent `git checkout`, `git add`, file edits, and test runs collide on `.git/index.lock` and cross-contaminate working files.
-   - **`4 × git clone`** wastes `60 GB` of disk and minutes of network/packfile decompression.
-   - **`4 × git worktree add`** creates 4 isolated working trees + private `HEAD`/`index` files in seconds while sharing **one** `.git/objects` store—provided you also isolate untracked dependency caches (`pnpm`/`uv` hardlinks), ephemeral ports, and test database schemas per worktree.
+2. **Why are ordinary containers risky for running customers' agents, and how do gVisor and Firecracker differ?**
 
-6. **How should `AGENTS.md` / `CLAUDE.md` files be structured across a 30-service polyglot monorepo?**
-   Keep the root `AGENTS.md` ultra-concise (`< 100–150` lines) covering only repo-wide git/CI rules and package topology. Place focused `AGENTS.md` files inside each subsystem (`services/payments/AGENTS.md`, `web/checkout/AGENTS.md`) listing **exact copy-pasteable build, typecheck, and single-test commands** plus non-obvious domain traps. Harnesses load ancestor instruction files lazily when the agent touches files in that subtree—keeping unrelated service rules out of context.
+   <details><summary>Answer</summary>
 
-7. **An agent makes all unit tests pass on a bugfix PR, yet code review reveals it deleted the failing edge-case assertion. How do you harden your harness against reward hacking?**
-   Treat test exit code `0` as *necessary* but not *sufficient*: (1) forbid modifying existing test assertions unless explicitly requested or justified, (2) run an independent read-only **`code-review` subagent** with fresh context solely inspecting `git diff` for weakened assertions, hardcoded test constants, or swallowed exceptions, and (3) run mutation/holdout evaluation suites in CI that the coding agent cannot read during generation.
+   Containers share the host kernel, so a kernel bug can cross between customers. gVisor answers most system calls in its own user-space kernel, which shrinks what reaches the host; it needs no virtualisation and costs most on file-heavy work. Firecracker gives each customer a real kernel in a tiny virtual machine, with near-complete compatibility, but the host must support KVM.
 
-8. **When is WebAssembly (`WASI`) superior to Firecracker MicroVMs for agent code execution, and where does WASI hit a wall?**
-   `WASI` isolates pure compute or lightweight TypeScript/Python plugins in **sub-millisecond** cold starts with kilobytes of memory and capability-explicit host imports—ideal for inline **Code Mode** data transformations or custom tool sandboxes. It hits a wall on general software-engineering tasks that require `fork()`/`exec()`, native `gcc`/`rust` toolchains, `numpy`/`pytorch` C/CUDA extensions, `git`, or multi-process databases—where a full Linux guest kernel inside **Firecracker** works out of the box.
+   </details>
+
+3. **An agent needs `GITHUB_TOKEN` and `NPM_TOKEN` but also runs untrusted tests. How do you handle the secrets?**
+
+   <details><summary>Answer</summary>
+
+   Keep them out of the sandbox. Give it placeholders and send all traffic through a decrypting proxy with a certificate authority made for that sandbox. Allow by host, method and path, and add the real token only then. Use short-lived tokens limited to one repository. Block private and metadata addresses, connect to the address you checked, reject ambiguous paths, and block direct name lookups.
+
+   </details>
+
+4. **Why keep `.git/hooks` and `.git/config` read-only, even when the agent may write to the project?**
+
+   <details><summary>Answer</summary>
+
+   They can contain commands that run later, outside the sandbox, with your permissions: a hook at commit time, `core.fsmonitor` during `git status`, or `core.sshCommand` during `git fetch`. The same applies to editor task files and build scripts. A sandbox controls what runs now, not what you run tomorrow.
+
+   </details>
+
+5. **Four agents, four bugs, one 15 GB repository. Compare one folder, four clones and four worktrees.**
+
+   <details><summary>Answer</summary>
+
+   One folder: they overwrite each other's files and branches. Four clones: safe, but about 60 GB if the 15 GB is copied each time, and slow. Four worktrees: separate files, branch and index, with one shared history. You still need to install dependencies in each and give each its own ports and test database. None of these is a security boundary.
+
+   </details>
+
+6. **How would you organise rule files for 30 services in several languages?**
+
+   <details><summary>Answer</summary>
+
+   A short root file: how the repository is laid out, commit rules, what never to touch. One file per service with exact build, type-check and single-test commands, and the traps that are not obvious. Load them only when that folder is touched. Move anything a tool can enforce into the tool. Test the files with new sessions, and delete rules that change nothing.
+
+   </details>
+
+7. **All tests pass, but review shows that the agent deleted the failing assertion. How do you prevent it?**
+
+   <details><summary>Answer</summary>
+
+   Passing tests are necessary and not sufficient. Make existing tests read-only unless the task is to change them, and flag any change to them. Have a separate reviewer with fresh context look for weakened assertions, hard-coded results and swallowed errors. Keep some tests the agent never sees and run them at the end.
+
+   </details>
+
+8. **When is WebAssembly a better sandbox than a virtual machine, and where does it stop?**
+
+   <details><summary>Answer</summary>
+
+   For small, self-contained programs that need instant start and only the functions you provide, such as transforming data between tool calls. It stops where you need processes, a shell, Git, compilers or native libraries. Software engineering needs those, so use a virtual machine or gVisor.
+
+   </details>
 
 ---
 
 ## ✅ Best practices checklist
 
-- [ ] **Hard rule:** Require exact-uniqueness matching (`occurrences == 1`) and read-before-write freshness checks on all surgical file edits (`old_str → new_str`); never perform blind global string replacements.
-- [ ] **Hard rule:** Normalize `CRLF`/`LF` during edit matching while preserving each file's original line-ending style on disk.
-- [ ] **Hard rule:** Never run multi-tenant or untrusted cloud agent workloads in plain shared-kernel Docker containers; enforce **Firecracker KVM MicroVMs** or **`gVisor`** syscall isolation.
-- [ ] **Hard rule:** Never inject raw API keys, cloud credentials, or `GITHUB_TOKEN` into sandbox `env` variables; hold secrets in an **outside-the-sandbox TLS-terminating Egress Proxy** bound to explicit `(hostname, method, path_prefix)` policies.
-- [ ] **Hard rule:** Resolve DNS at the egress proxy and block outbound connections to loopback, RFC 1918 private subnets, CGNAT (`100.64.0.0/10`), cloud metadata IPs (`169.254.169.254`), and raw unproxied UDP/DNS (`:53`).
-- [ ] **Hard rule:** Protect `.git/hooks/`, `.git/config`, and IDE auto-execute files (`.vscode/tasks.json`) as read-only or human-approval-gated inside local CLI sandboxes.
-- [ ] **Hard rule:** Never mount `/var/run/docker.sock` inside an agent execution container.
-- [ ] **Hard rule:** Isolate every concurrent coding subagent in its own **Git worktree (`git worktree add`)** with dedicated ports and test DB namespaces—never share one mutable working tree across parallel writers.
-- [ ] **Judgement call:** Run a **tiered verification funnel** (`<100 ms` AST/LSP check after every edit → `<5s` targeted test file selector during iteration → full package lint/test suite once before finishing).
-- [ ] **Judgement call:** Keep root `AGENTS.md` / `CLAUDE.md` under `~150` lines of exact build/test commands and high-cost traps; push subsystem-specific instructions into subdirectory `AGENTS.md` files loaded lazily.
-- [ ] **Judgement call:** Use `pnpm` / `uv` content-addressable hardlink caches or CoW filesystem snapshots so new Git worktrees hydrate dependencies in `< 2s`.
-- [ ] **Judgement call:** Pair autonomous coding loops with an independent `git diff` review step to verify tests were fixed legitimately rather than skipped or weakened.
+- [ ] **Hard rule:** Edits must match exactly one place in a file that has not changed since it was read.
+- [ ] **Hard rule:** Handle Windows and Unix line endings, and keep each file's own style.
+- [ ] **Hard rule:** Let tests or a compiler decide when a task is complete, and protect them from the agent.
+- [ ] **Hard rule:** Never run strangers' code for several customers in plain containers.
+- [ ] **Hard rule:** Keep real secrets outside the sandbox, and add them in a proxy by host, method and path.
+- [ ] **Hard rule:** Block private and metadata addresses and direct name lookups.
+- [ ] **Hard rule:** Protect Git hooks and configuration, editor tasks and build scripts.
+- [ ] **Hard rule:** Never expose the Docker socket.
+- [ ] **Hard rule:** Give each parallel agent its own worktree, ports and test database.
+- [ ] **Judgement call:** Check syntax after each edit, the nearest test while working, and everything once at the end.
+- [ ] **Judgement call:** Keep the root rule file under about 150 lines, with exact commands.
+- [ ] **Judgement call:** Use shared dependency caches so that new worktrees are ready quickly.
+- [ ] **Judgement call:** Have fresh eyes review the changes for weakened tests.
+
+This is the second stopping point from the introduction. Starting from one loop with two functions, you have built versions that use remote tools, search a manual under proper permissions, and repair the cause of the trouble with a test as judge. A real product would combine them; the loop is the same in each. So far every one has worked alone. Chapter 07 asks when several agents do better than one, and when they only cost more.
 
 ---
 

@@ -1,143 +1,464 @@
 # 01 · LLM Inference, KV Cache & Tool-Calling Internals
 
-> **An LLM agent is not a stateless function call over strings; it is a stateful distributed GPU memory workload governed by HBM bandwidth, prefix radix trees, logit bitmasks, and strict multi-turn wire state machines.**
-> Every mysterious production failure in agentic systems—12-second time-to-first-token spikes on turn 6, runaway API bills, "strict" JSON outputs filled with fabricated IDs, and truncated tool arguments that crash parsers—traces directly to a violated invariant inside the inference engine.
+In chapter 00 a scripted function played the part of the model. This chapter opens the real thing. We follow one short question, *"Why did invoice INV-9042 fail?"*, from the characters you type to the tool call that comes back, and stop at each place where something can go wrong or cost money.
+
+The first half needs no background beyond programming and a little arithmetic. The second half goes into the machinery professionals tune: why long prompts are slow to start, why an innocent timestamp can multiply a bill, how a server can force valid JSON and still return a false fact, and what must be sent back to a model between tool calls.
 
 **In this chapter:**
-[Beginner mental model](#-beginner-mental-model--60-second-intuition) ·
-[Precise definitions](#precise-definitions) ·
-[GPU inference, KV cache & prefix caching](#gpu-inference-physics-prefill-decode-kv-cache--prefix-caching) ·
-[Structured outputs & constrained decoding](#structured-outputs--constrained-decoding-internals) ·
-[Tool calling vs. ReAct vs. CodeAct & thinking](#action-protocols-native-tool-calling-vs-react-vs-codeact--interleaved-thinking) ·
-[Design patterns](#-design-patterns-in-play) ·
+[From text to a tool call](#-beginner-mental-model--60-second-intuition) ·
+[Speed, memory and prompt caching](#gpu-inference-physics-prefill-decode-kv-cache--prefix-caching) ·
+[Forcing valid JSON](#structured-outputs--constrained-decoding-internals) ·
+[Tool calls, code as action, and thinking](#action-protocols-native-tool-calling-vs-react-vs-codeact--interleaved-thinking) ·
+[Definitions](#precise-definitions) ·
 [Interview questions](#-senior-level--fde-interview-questions) ·
-[Best practices checklist](#-best-practices-checklist)
+[Checklist](#-best-practices-checklist)
 
 **Previous:** [00 · Introduction ←](00-introduction.md) · **Index:** [README](README.md) · **Next:** [02 · Workflows vs. Autonomous Agents & Orchestration Patterns →](02-workflows-vs-agents-and-orchestration-patterns.md)
 
 ---
 
-> ✅ **Canonical:** Every hardware, wire-protocol, and decoding claim in this chapter corresponds directly to vLLM/SGLang scheduler internals, `xgrammar`/`outlines` automaton masks, and Anthropic/OpenAI wire payloads.
-> 🟠 **Depends:** Exact discount tiers, KV block sizes (`16`–`128` tokens), and minimum cacheable token thresholds (`1,024`–`4,096` tokens) vary by model provider and serving configuration—always verify via response `usage` telemetry.
-
-```mermaid
-flowchart LR
-    P["Prompt Prefix<br/>(Tools + System + History)"] --> R{"Radix / Block<br/>KV Cache Hit?"}
-    R -- "Prefix Hit (Skip Cached Blocks)" --> SF["Suffix Prefill<br/>(New Tail Tokens Only)"]
-    R -- "Cold Miss (0 Cached Blocks)" --> PF["Full Prefill Pass<br/>(Parallel QKV GEMM)"]
-    SF --> D["Decode Loop<br/>(HBM Bandwidth-Bound)"]
-    PF --> D
-    D --> M["Grammar FSM Mask<br/>(Disallowed Logits = -inf)"]
-    M --> S["Softmax + Sample<br/>Next Token"]
-    S --> SR{"Stop Reason?"}
-    SR -- "Continue" --> D
-    SR -- "tool_use / end_turn / max_tokens" --> OUT["Wire Response<br/>(thinking + tool_use)"]
-```
-
-| If you remember one thing from this chapter | It prevents |
-|---|---|
-| Injecting `datetime.now()` or unsorted JSON keys at the top of a prompt invalidates every downstream KV block | Losing 75–90% input-cost discounts and multiplying Time-to-First-Token (TTFT) on every agent turn |
-| Constrained decoding sets `logits[invalid] = -inf`; it never verifies truth | Trusting `strict: true` JSON schemas to stop hallucinated UUIDs, SQL columns, or policy verdicts |
-| Schema property order dictates autoregressive token generation order | Forcing the model to commit to `verdict: bool` *before* generating `reasoning_steps: list[str]` |
-| `stop_reason == "max_tokens"` emits syntactically incomplete `tool_use` JSON on the wire | Unhandled JSON parse crashes or half-written file mutations in production tool runners |
-| Reasoning models sign or encrypt `thinking` blocks across tool-call turns | Stripping `thinking` blocks during history replay and degrading multi-step tool accuracy (or getting `400` errors) |
-
----
-
 ## 🌱 Beginner Mental Model & 60-Second Intuition
 
-> 🌍 **Real-world analogy:** Imagine hiring a **speed-reading legal clerk** working at a desk with **sticky-note binders**. When you hand the clerk a 50-page case file, reading all 50 pages at once and writing margin sticky notes on every paragraph is **Prefill** (fast per page because the clerk skims whole pages in parallel, yet heavy in total effort). Typing out a reply one word at a time while flipping back through every sticky note after *each word* is **Decode** (slow per word because the clerk spends almost all their time hauling binders across the desk, not thinking). **Prefix Caching** means keeping yesterday's binder of sticky notes on the shelf—unless you staple a fresh "Current Time: 12:10:35" cover sheet onto page 1, which shifts every page number and forces the clerk to throw out the entire binder and re-read all 50 pages from scratch.
+Here is the whole journey in one paragraph. Your text is cut into pieces and each piece becomes a number. Each number is looked up to get a list of numbers that carries some meaning. The model lets every piece look at the pieces before it and mix in what is relevant, many times over. At the end it gives every possible next piece a score. One is chosen, added to the text, and the process repeats. A tool call is simply text produced this way, in a format your program recognises.
 
-### Compass: How to read this chapter if you are new
+The next steps take that paragraph apart.
 
-1. **Follow a single agent turn chronologically:** An agent turn enters the GPU as a token array (**Prefill**), reuses cached attention tensors (**Prefix Cache**), generates tokens one by one through a grammar stencil (**Constrained Decoding**), and yields control back to your host process via a typed wire frame (**`tool_use` + `stop_reason`**).
-2. **Separate cost from latency:** Input tokens dominate *dollar cost* in deep 20-turn loops unless prefix-cached; output tokens dominate *wall-clock latency* because autoregressive decode is serialized one token per HBM memory sweep.
-3. **Inspect raw HTTP payloads before trusting SDK wrappers:** Most agent framework bugs disappear once you log raw `usage`, `stop_reason`, `thinking`, and `tool_use` blocks.
+### Step 1: text becomes tokens
 
-| Question you want answered | Jump to | Core rule to remember |
-|---|---|---|
-| *"Why did turn 12 of my agent take 9 seconds before streaming a single character?"* | [GPU Inference Physics](#gpu-inference-physics-prefill-decode-kv-cache--prefix-caching) | A dynamic byte near token 0 busted the prefix KV cache, forcing full quadratic/linear prefill recomputation. |
-| *"How does `strict: true` guarantee valid JSON without fine-tuning, and why did it still invent a fake user ID?"* | [Structured Outputs & Constrained Decoding](#structured-outputs--constrained-decoding-internals) | An FSM masks invalid syntax tokens to `-inf`, redistributing probability mass onto syntactically legal hallucinations. |
-| *"Should my agent emit JSON `tool_use`, ReAct text, or executable Python (`CodeAct`)?"* | [Action Protocols & Interleaved Thinking](#action-protocols-native-tool-calling-vs-react-vs-codeact--interleaved-thinking) | Default to native `tool_use` for typed atomic APIs; add sandboxed `CodeAct` when composing loops/filters over many steps. |
+A model does not see letters or words. A **tokenizer** cuts the text into **tokens** from a fixed list, called the vocabulary, and replaces each with its position in the list. This is the real output of `o200k_base`, a public OpenAI tokenizer with about 200,000 entries:
 
----
+| Piece | `Why` | ` did` | ` invoice` | ` INV` | `-` | `904` | `2` | ` fail` | `?` |
+|---|---|---|---|---|---|---|---|---|---|
+| ID | 13903 | 2242 | 36161 | 67688 | 12 | 42415 | 17 | 7111 | 30 |
 
-## Precise definitions
+Nine tokens. Two details explain a lot of later trouble.
 
-Loose terminology hides architectural bugs. Pin down the exact runtime meaning of each term before designing an agent harness:
+The space belongs to the word that follows, so ` invoice` (36161) and `invoice` (48401) are different tokens. To the model they start out as unrelated numbers whose similarity it had to learn.
 
-| Term | Plain-English + Formal runtime meaning | Senior FDE trap |
-|---|---|---|
-| **Prefill Phase** | **Plain English:** Processing the entire input prompt in one parallel pass to populate attention state and emit the first token. **Formal:** Parallel matrix-matrix (`GEMM`) forward pass over `N` prompt tokens computing `K` and `V` projections for every transformer layer. | Assuming long prompts are slow because of sequential loops—prefill is **compute-bound** on Tensor Cores and scales far better per token than generation, up until attention (`O(N²)`) saturates FLOPs. |
-| **Decode Phase** | **Plain English:** Generating output tokens one at a time, feeding each newly sampled token back in to produce the next. **Formal:** Sequential matrix-vector (`GEMV`) steps where batch-1 token generation reads all model weights plus the growing KV cache from GPU High-Bandwidth Memory (HBM) per token. | Treating 1,000 input tokens and 1,000 output tokens as equal latency—1,000 output tokens require **1,000 full HBM weight sweeps**, making decode **memory-bandwidth-bound** and 3–5× more expensive per token. |
-| **Arithmetic Intensity** | **Plain English:** How many math operations the GPU performs for every byte it hauls out of memory. **Formal:** Ratio `FLOPs / Bytes_Transferred` relative to a GPU's ridge point (`Peak_FLOPs / Peak_HBM_Bandwidth`, ~`295 FLOPs/byte` on an NVIDIA H100 SXM in BF16). | Optimizing model FLOPs when batch size is small—below ~295 tokens in flight, Tensor Cores sit idle waiting on HBM wires. |
-| **KV Cache** | **Plain English:** Saved Key and Value vectors for all prior tokens so the model does not recompute past tokens' representations during decode. **Formal:** Per-layer GPU HBM tensor storing `K, V ∈ ℝ^(seq_len × kv_heads × head_dim)` across `L` layers (`2 × L × H_kv × D_head × bytes × seq_len`). | Forgetting KV cache HBM pressure—even with Grouped-Query Attention (GQA), 64 concurrent 100K-token agent sessions consume tens of gigabytes of HBM and trigger request preemption. |
-| **PagedAttention & vLLM APC** | **Plain English:** Splitting KV memory into fixed-size virtual pages and indexing full pages by a chained prefix hash for cross-turn reuse. **Formal:** vLLM block-table indirection (`arXiv:2309.06180`) paired with **Automatic Prefix Caching (APC)** hashing `(parent_block_hash, block_token_ids, extra_keys)`. | Allocating contiguous `max_context` buffers (60–80% HBM waste) or mutating *any* early token, which changes every downstream chained block hash. |
-| **RadixAttention** | **Plain English:** Storing variable-length token prefixes and their physical KV pages in an LRU radix tree (prefix trie) across requests—without fixed-block cryptographic hash chaining. **Formal:** SGLang tree-structured KV cache (`arXiv:2312.07104`) splitting/merging radix edges on token-ID sequences and evicting cold leaves via LRU. | Assuming non-matching middle tokens still share suffix KV pages—causal RoPE positions mean divergence at token `k` still forces recomputation from `k` onward. |
-| **Constrained Decoding** | **Plain English:** Applying a live stencil over the model's 100K+ vocabulary at each step so syntactically illegal next tokens cannot be picked. **Formal:** Compiling a regular expression or Context-Free Grammar (CFG) into a Pushdown Automaton / FSM bitmask enforcing `logits[disallowed] = -∞` prior to `softmax`. | Confusing *schema compliance* with *factual grounding*—when the model wants to abstain or explain uncertainty, the mask forces it to pick the highest-logit valid JSON token instead. |
-| **Stop Reason (`stop_reason`)** | **Plain English:** The explicit enum returned by the inference server explaining *why* decode halted. **Formal:** Terminal state transition (`end_turn`/`stop`, `tool_use`/`tool_calls`, `max_tokens`/`length`, `stop_sequence`, `refusal`/`content_filter`). | Checking `if response.tool_calls:` without checking `stop_reason == "max_tokens"` first—truncated tool calls silently pass partial arguments downstream. |
-| **Interleaved Thinking** | **Plain English:** Dedicated scratchpad reasoning tokens emitted *between* tool results and subsequent tool calls inside a single user request. **Formal:** Distinct `thinking` content blocks (often accompanied by a cryptographic `signature` or encrypted reasoning state) interleaved into the assistant trajectory. | Dropping `thinking` blocks when appending `tool_result`—models trained with interleaved RL lose their latent plan and either degrade sharply on tool benchmarks or reject the request. |
+And `INV-9042` is not one thing. It is four pieces: ` INV`, `-`, `904`, `2`. `INV-9043` differs only in the last piece. When a model writes an ID it assembles it from fragments, so a wrong ID can look perfectly natural. That is why IDs should come from tool results and be checked by code.
+
+Every model family has its own tokenizer. The same text can be noticeably more tokens on another model: Anthropic says the tokenizer used since Claude Opus 4.7 produces about 30% more tokens than its older one. Languages differ too. The Hindi question *चालान INV-9042 क्यों विफल हुआ?* takes 13 tokens with `o200k_base`. Count with the provider's own token counter before you estimate a cost.
+
+### Step 2: each token becomes a list of numbers
+
+The number 36161 says nothing about invoices. So the model keeps a table with one row per vocabulary entry, and each row is a list of numbers, typically several thousand of them. The row for a token is its **embedding**. Programmers can think of an array lookup: `embedding = table[36161]`.
+
+Nobody fills in the table by hand. During training its numbers are adjusted until they help predict text, and as a side effect, tokens used in similar ways end up with similar rows. ` invoice` and ` receipt` land near each other, ` banana` further away.
+
+A list of numbers like this is also called a **vector**, and you can picture it as a point on a map, except with thousands of directions instead of two. Chapter 05 uses the same idea to search documents by meaning.
+
+### Step 3: tokens look back at each other
+
+At this point ` INV` has the same embedding whether the sentence is about a failure or a refund. The model has to work out what each token means *here*. The mechanism is called **attention**.
+
+For each token the model computes three vectors from its current one, by multiplying with tables of numbers learned in training:
+
+- a **query**: what this token is looking for;
+- a **key**: what this token offers to others looking;
+- a **value**: the information it passes on if it is chosen.
+
+Every token compares its query with the keys of the tokens before it (and its own). A good match means it takes more of that token's value.
+
+Let us do one by hand. Suppose the model has written `{"invoice_id":"` and must decide what comes next. The newest token's query means, roughly, "I need an identifier connected with billing". Real vectors have thousands of numbers whose meaning nobody assigned. We use two invented ones: *how much like a billing word* and *how much like an identifier*. To keep the example small, treat `INV-9042` as one token, and use the same vector as key and value.
+
+The query is (1, 2). To compare it with a key, multiply matching positions and add. This is the **dot product**. Then divide by the square root of how many numbers each vector has (two here, so √2 ≈ 1.41), which keeps the numbers in a manageable range.
+
+| Token | Key | Dot product | ÷ √2 | Share of attention |
+|---|---|---|---:|---:|
+| Why | (0.1, 0.0) | 0.1 + 0.0 = 0.1 | 0.07 | 0.007 |
+| did | (0.0, 0.1) | 0.0 + 0.2 = 0.2 | 0.14 | 0.007 |
+| invoice | (2.0, 0.5) | 2.0 + 1.0 = 3.0 | 2.12 | 0.054 |
+| INV-9042 | (1.0, 3.0) | 1.0 + 6.0 = 7.0 | 4.95 | **0.918** |
+| fail | (1.0, 0.0) | 1.0 + 0.0 = 1.0 | 0.71 | 0.013 |
+
+The last column comes from **softmax**, a function that turns any list of scores into positive shares that add up to 1. It raises *e* (about 2.718) to each score, then divides each result by the total. For `INV-9042`, *e*^4.95 is about 141 and the five results add up to about 154, so its share is 141 ÷ 154 ≈ 0.92. Larger scores win by a wide margin.
+
+The new vector is the values mixed in these shares: about (1.04, 2.78), nearly the vector of `INV-9042` itself. The empty slot now "knows" that the ID in the question belongs here. Copying a value from the prompt into a tool call works through many such steps.
+
+You can already see the weakness. The shares must add up to 1. Fill the prompt with a hundred other identifiers and each takes a slice. That is one reason a crowded context lowers accuracy, and chapter 03 returns to it.
+
+### Step 4: many layers
+
+A model does this many times in parallel, each time with different learned tables, so that one **head** can follow grammar while another tracks names. After attention, each token's vector passes through a small network by itself, which transforms what it has gathered. Attention plus that network is one **layer**. Large models stack dozens of layers, each working on the output of the previous one. Attention alone ignores word order, so position is built into the calculation as well.
+
+The learned numbers in all these tables are the model's **parameters** or **weights**. "A 70-billion-parameter model" has 70 billion of them. They are fixed when you use the model. Your prompt does not change them, which is why the model remembers nothing afterwards.
+
+This design is called a **transformer**. In the models we use here, a token may look only at itself and earlier tokens, never later ones. That rule, **causal attention**, will explain both caching and a surprising fact about JSON field order.
+
+### Step 5: scores for the next token
+
+After the last layer, the final token's vector is turned into one score for every entry in the vocabulary. These scores are called **logits**. Softmax turns them into probabilities.
+
+To keep the sum short, pretend the vocabulary has only three entries. After `{"invoice_id":"` they score like this:
+
+| Next token | Logit | *e*^logit | Probability |
+|---|---:|---:|---:|
+| `INV` | 5.0 | 148.4 | 148.4 ÷ 158.5 = 0.936 |
+| `inv` | 2.0 | 7.4 | 0.047 |
+| `1` | 1.0 | 2.7 | 0.017 |
+
+The server then picks one, a step called **sampling**. Picking at random according to the probabilities gives `INV` about 94 times in 100. Always picking the largest is called greedy choice.
+
+**Temperature** adjusts how adventurous the pick is, by dividing every logit before softmax. At temperature 0.5 the scores become 10, 4 and 2, and `INV` rises to 0.997. At temperature 2 they become 2.5, 1 and 0.5, and `INV` falls to 0.74. A low temperature makes output more predictable, not more truthful: if the best-scoring token is wrong, you get the wrong token more consistently. Several current reasoning models do not accept a temperature setting at all, so check your model's documentation.
+
+Even with greedy choice, the same request can occasionally give a different answer. Servers process many requests together, and tiny rounding differences can swap two nearly equal scores. Design for small variation.
+
+### Step 6: repeat, one token at a time
+
+The chosen token is appended to the text and the model runs again to choose the following one. The arguments `{"invoice_id":"INV-9042"}` are nine tokens in `o200k_base`, so they need nine rounds. Nothing goes back to fix an earlier token. The model can only continue from what it has already written, right or wrong.
+
+Two different kinds of work are hiding here:
+
+- **Prefill** reads the prompt. All its tokens are known, so they can be processed together.
+- **Decode** writes the answer. Each token depends on the one before, so they must be produced in turn.
+
+This is why a long prompt delays the *first* token, while a long answer keeps you waiting *throughout*.
+
+### Step 7: keep the work you have done
+
+When token 10 is being chosen, tokens 1 to 9 need keys and values again. Because a token can only look backwards, adding token 10 cannot change the keys and values of tokens 1 to 9. So the server stores them. This store is the **KV cache** (K for key, V for value).
+
+This program does the hand calculation above, then writes three more tokens with and without a cache, counting how often it computes a key and value. Save it as `attention_demo.py`:
+
+```python
+"""One attention step, then the same generation with and without a KV cache."""
+import math
+
+# Invented 2-number vectors: (looks like a billing word, looks like an identifier).
+VECTORS = {
+    "Why": (0.1, 0.0), "did": (0.0, 0.1), "invoice": (2.0, 0.5),
+    "INV-9042": (1.0, 3.0), "fail": (1.0, 0.0), '"invoice_id":"': (1.0, 2.0),
+}
+work = 0
+
+
+def key_and_value(token):
+    """A real model multiplies by learned matrices here. We count the work instead."""
+    global work
+    work += 1
+    vector = VECTORS.get(token, (0.5, 0.5))
+    return vector, vector
+
+
+def softmax(scores):
+    biggest = max(scores)
+    powers = [math.exp(s - biggest) for s in scores]
+    return [p / sum(powers) for p in powers]
+
+
+def attend(query, keys, values):
+    scores = [sum(q * k for q, k in zip(query, key)) / math.sqrt(2) for key in keys]
+    weights = softmax(scores)
+    mixed = [sum(w * v[d] for w, v in zip(weights, values)) for d in range(2)]
+    return scores, weights, mixed
+
+
+prompt = ["Why", "did", "invoice", "INV-9042", "fail"]
+query = VECTORS['"invoice_id":"']
+pairs = [key_and_value(t) for t in prompt]
+scores, weights, mixed = attend(query, [k for k, _ in pairs], [v for _, v in pairs])
+for token, score, weight in zip(prompt, scores, weights):
+    print(f"{token:10} score {score:5.2f}  weight {weight:.3f}")
+print("mixed:", [round(x, 2) for x in mixed])
+
+written = ['{"', "invoice_id", '":"']
+
+
+def generate(use_cache):
+    global work
+    work, cache, outputs = 0, [], []
+    for step in range(3):
+        seen = prompt + written[:step]
+        if use_cache:
+            cache += [key_and_value(t) for t in seen[len(cache):]]
+        else:
+            cache = [key_and_value(t) for t in seen]
+        outputs.append(attend(query, [k for k, _ in cache], [v for _, v in cache])[2])
+    return outputs, work
+
+
+plain, plain_work = generate(use_cache=False)
+cached, cached_work = generate(use_cache=True)
+print("same result:", plain == cached, "| work without cache:", plain_work, "| with cache:", cached_work)
+```
+
+```text
+Why        score  0.07  weight 0.007
+did        score  0.14  weight 0.007
+invoice    score  2.12  weight 0.054
+INV-9042   score  4.95  weight 0.918
+fail       score  0.71  weight 0.013
+mixed: [1.04, 2.78]
+same result: True | work without cache: 18 | with cache: 7
+```
+
+Without the cache, the three rounds handle 5, 6 and 7 tokens: 18 in total. With it, five tokens are handled once and then one per round: 7. The results are identical. The cache costs memory and saves repeated work, much like keeping a decoded bitmap instead of decoding the same file for every frame.
+
+Now recall that an agent resends its whole history on every call. If the provider keeps the KV cache from the previous call, and the new request begins with the same tokens, it can skip straight to the new part. This is **prompt caching**, and it is what makes long agent runs affordable.
+
+### Step 8: why the model writes a tool call
+
+Nothing in steps 1 to 7 mentions tools. The behaviour comes from training and from formatting.
+
+Training has stages. First the model learns to predict the next token over a huge collection of text. Then it is trained on examples and feedback for conversations, instructions and tool use, until producing a well-formed tool request in the right situation becomes a likely continuation.
+
+At run time, the server turns your JSON request into one long piece of text, with special marker tokens separating the parts. The exact markers differ by model and are often not published. With invented markers, it looks something like this:
+
+```text
+[TOOLS]
+get_invoice(invoice_id: string) - Read one invoice by its ID, for example INV-9042.
+requeue_invoice(invoice_id: string) - Put a failed invoice back in the processing queue.
+[SYSTEM]
+You help an on-call engineer with invoices. Read an invoice before you change it.
+[USER]
+Why did invoice INV-9042 fail? Re-queue it if that is safe.
+[ASSISTANT]
+```
+
+The model continues after `[ASSISTANT]`. It might write a sentence. It might write a tool-call marker, a tool name and some JSON. The server recognises the second case and returns it to you as structured data.
+
+This view answers several beginner questions at once. Tool descriptions are prompt text, so you pay for them on every call and their wording affects which tool is chosen. The model "knows" your function exists only because its description is in the text. And a tool result, once added, is just more text, which is why a malicious one can influence what comes next.
+
+**System** instructions are the part written by the developer and meant to apply to the whole conversation. Models are trained to give them more weight than user text, but that is a tendency and not a lock.
+
+### Step 9: the real messages
+
+Here is that exchange in the format of Anthropic's Messages API. The first request (shortened to one tool):
+
+```json
+{
+  "model": "claude-sonnet-5-6",
+  "max_tokens": 16000,
+  "system": "You help an on-call engineer with invoices. Read an invoice before you change it.",
+  "tools": [{
+    "name": "get_invoice",
+    "description": "Read one invoice by its ID, for example INV-9042.",
+    "input_schema": {
+      "type": "object",
+      "properties": {"invoice_id": {"type": "string"}},
+      "required": ["invoice_id"]
+    }
+  }],
+  "messages": [{"role": "user", "content": "Why did invoice INV-9042 fail?"}]
+}
+```
+
+`max_tokens` is the most the model may write in this one reply. `input_schema` describes the arguments using **JSON Schema**, a standard way to describe the shape of JSON data: here, an object with one required text field.
+
+The reply has this shape (the values are illustrative, not a recorded response):
+
+```json
+{
+  "stop_reason": "tool_use",
+  "content": [
+    {"type": "thinking", "thinking": "", "signature": "EosnCkYICxIM..."},
+    {"type": "tool_use", "id": "toolu_01A", "name": "get_invoice", "input": {"invoice_id": "INV-9042"}}
+  ],
+  "usage": {"input_tokens": 640, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 85}
+}
+```
+
+**`stop_reason`** says why the model stopped writing. `tool_use` means it wants a tool. `end_turn` means it has finished. `max_tokens` means it was cut off, and whatever it wrote may be incomplete. Your loop should look at this field before anything else.
+
+The `thinking` block is private reasoning the model wrote before acting. On current Claude models the text is hidden by default, and the `signature` holds it in encrypted form. You must send the block back unchanged; a later section explains why.
+
+The next request repeats everything and adds two messages: the assistant's reply exactly as received, and the result.
+
+```json
+{"role": "user", "content": [
+  {"type": "tool_result", "tool_use_id": "toolu_01A", "is_error": false,
+   "content": "{\"status\": \"FAILED\", \"error\": \"FX_TIMEOUT\"}"}
+]}
+```
+
+Other providers use the same idea with different names. In the widely copied OpenAI Chat Completions format, the assistant message has a `tool_calls` list whose arguments are a JSON *string*, each result is its own message with `role: "tool"` and a `tool_call_id`, and the stop field is `finish_reason` with values such as `tool_calls`, `stop` and `length`. You will see both shapes in this guide.
+
+### Step 10: a real model in the same loop
+
+The loop from chapter 00 does not care who chooses the next step. This file, `stage1_real_model.py`, replaces the scripted function with a real API call and asks you before any change:
+
+```python
+"""Stage 1: the same loop, with a real model behind it. Needs: pip install anthropic"""
+import json
+import os
+
+import anthropic
+
+from invoice_agent import TOOLS, run_agent
+
+MODEL = "claude-sonnet-5-6"
+# US dollars per million tokens, from Anthropic's price page on 27 December 2026.
+PRICE = {"fresh": 2.00, "cache_write": 2.50, "cache_read": 0.10, "output": 10.00}
+SYSTEM = "You help an on-call engineer with invoices. Read an invoice before you change it."
+
+
+def cost_usd(usage):
+    return (usage.input_tokens * PRICE["fresh"]
+            + (usage.cache_creation_input_tokens or 0) * PRICE["cache_write"]
+            + (usage.cache_read_input_tokens or 0) * PRICE["cache_read"]
+            + usage.output_tokens * PRICE["output"]) / 1_000_000
+
+
+def make_real_model(client):
+    def real_model(messages, tools):
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=16_000,
+            cache_control={"type": "ephemeral"},
+            system=SYSTEM,
+            tools=[{"name": name, "description": tool["description"],
+                    "input_schema": tool["input_schema"]} for name, tool in sorted(tools.items())],
+            messages=messages,
+        )
+        return {
+            "stop_reason": response.stop_reason,
+            "content": [block.model_dump(exclude_none=True) for block in response.content],
+            "cost_usd": cost_usd(response.usage),
+        }
+    return real_model
+
+
+if __name__ == "__main__":
+    client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+    ask = lambda name, args: input(f"Allow {name} {json.dumps(args)}? [y/N] ").lower() == "y"
+    answer, messages = run_agent("Why did invoice INV-9042 fail? Re-queue it if that is safe.",
+                                 make_real_model(client), TOOLS, approve=ask)
+    print(answer)
+```
+
+It needs an Anthropic account, `pip install anthropic`, and your key in the `ANTHROPIC_API_KEY` environment variable. A short run like the one priced below costs about a cent. That is an estimate and not a cap: one reply that used all 16,000 permitted tokens would cost $0.16. For this guide it was tested with the current SDK against a simulated server, not a live account, so your model's wording and number of steps will differ from the script's. Everything later in the guide also runs without a key.
+
+Notice `sorted(tools.items())` and the fixed `SYSTEM` text. They keep the beginning of each request identical so that prompt caching can work.
+
+### What did that cost?
+
+Providers charge separately for tokens you send and tokens the model writes. Prices per million tokens (MTok) on 27 December 2026, from the [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) and [OpenAI](https://developers.openai.com/api/docs/pricing) price pages:
+
+| Model | Input | Cache write | Cache read | Output |
+|---|---:|---:|---:|---:|
+| Claude Haiku 5.5 (prompt ≤ 100K) | $0.10 | $0.125 | $0.01 | $0.50 |
+| Claude Sonnet 5.6 | $2.00 | $2.50 | $0.10 | $10.00 |
+| Claude Opus 5.6 | $4.00 | $5.00 | $0.20 | $20.00 |
+| GPT-6 Luna (prompt ≤ 272K) | $0.10 | $0.125 | $0.01 | $0.50 |
+| GPT-6.2 Sol (prompt ≤ 272K) | $2.00 | $2.50 | $0.10 | $10.00 |
+
+*Cache write* is the price of processing a token and storing the work; *cache read* is the price of reusing it. The Claude write prices are for a five-minute lifetime, the OpenAI ones for thirty minutes.
+
+Suppose the instructions, tools and question are 2,000 tokens and the run takes three calls on Claude Sonnet 5.6:
+
+| Call | Reused from cache | Newly written to cache | Output |
+|---:|---:|---:|---:|
+| 1 | 0 | 2,000 | 80 |
+| 2 | 2,000 | 150 | 80 |
+| 3 | 2,150 | 100 | 40 |
+| Total | 4,150 | 2,250 | 200 |
+
+The cost is 4,150 × $0.10 + 2,250 × $2.50 + 200 × $10, all divided by a million: **$0.0080**. Without caching, 6,400 input tokens at $2 plus the same output come to **$0.0148**. The difference is small here and grows quickly with the length of the run, because each call resends everything before it.
+
+You now have the complete picture at the first level: text → tokens → vectors → attention → scores → one token at a time → a tool call → your code → more text. If this was new, it is a fine place to pause. You can go on to chapter 02 and return for the rest of this chapter when speed, cost or malformed output becomes your problem.
+
+| If you want to know | Go to |
+|---|---|
+| Why the first word took nine seconds, or why the bill jumped | [GPU inference physics](#gpu-inference-physics-prefill-decode-kv-cache--prefix-caching) |
+| How `strict: true` guarantees JSON, and why the ID was still invented | [Structured outputs](#structured-outputs--constrained-decoding-internals) |
+| How parallel tool calls, code execution and thinking blocks work | [Action protocols](#action-protocols-native-tool-calling-vs-react-vs-codeact--interleaved-thinking) |
 
 ---
 
 ## GPU Inference Physics: Prefill, Decode, KV Cache & Prefix Caching
 
 ### 1 · In one line
-🟢 **Do this (`✅ Canonical`):** **Structure every agent prompt as an immutable, byte-identical prefix (`Canonical Sorted Tools -> Static System -> Append-Only History`) so multi-turn agent loops hit GPU prefix KV caches instead of paying full prefill compute and input-token billing on every turn.**
+
+🟢 **Do this (`✅ Canonical`):** keep the beginning of every request identical, byte for byte, and add new material only at the end, so each call reuses the work of the one before.
 
 ### 2 · 🌍 Real-world analogy
-> Think of an assembly-line stamping press vs. a warehouse forklift. **Prefill** is feeding a stack of 64 steel sheets into a hydraulic press in a single stroke—the press works at 100% mechanical capacity. **Decode** is sending a forklift across a giant warehouse to fetch a 140-ton die, stamp **one** tiny washer, put the die back, and repeat 500 times for 500 washers. **Prefix caching** means keeping all completed sub-assemblies stacked on numbered pallets by exact part sequence; swap a single bolt on pallet #1 and every downstream pallet has to be melted down and re-stamped.
+
+Prefill is like a printing press: it takes a while to set up, then prints many sheets at once. Decode is like sending someone to a warehouse to fetch the entire machine for each single sheet. Most of the time goes on carrying. The comparison ends there, because a KV cache can be *shared* between requests, and a printed sheet cannot.
 
 ### 3 · The problem it solves
-An autonomous coding or research agent rarely makes one LLM call—it executes 10 to 40 sequential turns where history grows monotonically (`10K -> 15K -> 22K -> ... -> 80K` tokens). Without KV prefix reuse, cumulative prefill tokens scale quadratically with turn count (`∑_{t=1}^{T} N_t ≈ O(T²)`):
 
-| Naive agent prompt habit | Production cost in a 20-turn, 40K-token average loop |
-|---|---|
-| **Prepending `Current time: 2026-11-26T12:10:35.402Z` on line 1 of the system prompt** | Busts KV block `0` on **every single turn**; 0% prefix cache hit rate; ~800K uncached input tokens billed instead of ~80K fresh + ~720K cached (up to **5–8× higher API bill** and **4–10× worse TTFT**). |
-| **Building `tools=[...]` from a Python `set` or un-sorted dynamic plugin registry** | Non-deterministic tool ordering invalidates KV cache from the tool-definition block (~token 500) onward across worker processes. |
-| **Rewriting or summarizing Turn 2 while running Turn 14 ("rolling window truncation")** | Shifts token offsets for Turns 3–13, destroying the entire historical KV prefix on *every* step instead of compacting once at an 80% watermark. |
+An agent's history grows, and all of it is sent every time. If a run makes *T* calls and each adds about the same amount, the total sent grows with *T*²: twice as many calls means about four times as many input tokens.
+
+Take a coding run of 20 calls that averages 40,000 input tokens per call: 800,000 tokens in total. If the beginning never changes, about 80,000 of those are new and 720,000 are repeats. On Claude Sonnet 5.6:
+
+- caching works: 80,000 × $2.50 + 720,000 × $0.10, per million = **$0.27**
+- caching broken: 800,000 × $2.00, per million = **$1.60**
+
+About six times the price, for the same answers. The usual causes are small and innocent:
+
+- **A timestamp or request ID near the top.** Everything after it is different on every call.
+- **Tools listed in an unstable order**, for example taken from a Python `set`. The tool list normally comes first, so a changed order spoils everything.
+- **Trimming or rewriting old messages on every call.** Each edit changes the text from that point on. Compress rarely and in one go instead (chapter 03).
 
 ### 4 · Why it was designed this way (forcing constraint & invariant)
-- **The forcing constraint (Roofline Physics & Causal Attention):** An NVIDIA H100 SXM delivers ~`989 TFLOP/s` of BF16 matrix math over ~`3.35 TB/s` of HBM3 bandwidth—a ridge point of `989 × 10¹² / (3.35 × 10¹²) ≈ 295 FLOPs/byte`. A linear weight matrix `W ∈ ℝ^(d × d)` (`2d²` bytes in BF16) multiplied by `B` tokens performs `2 B d²` FLOPs, giving arithmetic intensity `2 B d² / (2 d²) = B` FLOPs/byte (ignoring KV reads). During **Prefill** (`B = 8,192` tokens), intensity exceeds `295` and saturates Tensor Cores. During single-stream **Decode** (`B = 1` token), intensity is ~`1 FLOP/byte`—the GPU spends >99% of wall time streaming weights and KV tensors out of HBM! Meanwhile, KV cache memory per token is:
-  `bytes_per_token = 2 (K & V) × layers × kv_heads × head_dim × precision_bytes`
-  For a Llama-3-70B-class GQA architecture (`80` layers, `8` KV heads, `128` head dim, `2` bytes BF16), each token occupies `2 × 80 × 8 × 128 × 2 = 327,680 bytes ≈ 320 KB`. A single 100K-token agent trajectory occupies **~30.5 GB of HBM**—nearly 40% of an 80 GB H100!
-- **The invariant (Causal Prefix Equivalence):** **Under causal self-attention (`mask[i, j] = -∞` for `j > i`) with deterministic positional encodings (RoPE), the `K` and `V` tensors of block `b` (`tokens[0 : (b+1)·block_size]`) are a pure mathematical function of the exact token ID sequence `tokens[0 : (b+1)·block_size]` and model weights.**
-- **Why prefix KV reuse is legal (two distinct engine architectures):** Because token `i` never attends to token `j > i`, appending new `tool_result` tokens at the tail of an agent conversation never alters the `K, V` projections of earlier positions. Production engines exploit this invariant in two distinct ways:
-  1. **vLLM Automatic Prefix Caching (APC):** Slices KV memory into fixed-size **PagedAttention** blocks (`16` or `64` tokens) and indexes each full block in a hash table keyed by a chained hash `H_b = Hash(H_{b-1}, block_b_token_ids, extra_keys)`.
-  2. **SGLang RadixAttention:** Maintains an explicit **radix tree (compressed trie)** directly over token-ID sequences pointing to physical KV pages (no SHA-256 block-hash chaining required), splitting tree edges where prompts diverge and evicting unreferenced leaf subtrees via LRU when HBM fills.
+
+To see why reading and writing cost so differently, you need two facts about the hardware. A **GPU** is a processor built to do the same arithmetic on many numbers at once. It keeps the model in its own fast memory, called **HBM** (high-bandwidth memory). Its speed is limited either by how fast it can calculate or by how fast it can fetch numbers from memory, whichever runs out first.
+
+NVIDIA's H100, a common data-centre GPU, can do about 989 trillion 16-bit operations per second and read about 3.35 trillion bytes per second. Divide the two: it must do roughly 295 operations on every byte it fetches to keep its calculators busy.
+
+- **In prefill**, thousands of tokens pass through together. Each weight is fetched once and used for every token, so there is plenty to calculate per byte. Prefill is limited by calculation. (In papers: a matrix-times-matrix operation, GEMM, which is *compute-bound*.)
+- **In decode for one user**, one token passes through. Each weight is fetched, used once and put away. The calculators sit idle waiting for memory. Decode is limited by memory speed. (A matrix-times-vector operation, GEMV, which is *memory-bandwidth-bound*.)
+
+Here is a rough estimate for a 70-billion-parameter model stored at one byte per parameter, 70 GB:
+
+- *Writing one token* must read all 70 GB: 70 ÷ 3,350 ≈ 0.021 seconds, so at most about 48 tokens per second for one user.
+- *Reading a 10,000-token prompt* takes about 2 operations per parameter per token: 2 × 70 billion × 10,000 = 1.4 × 10¹⁵ operations, or 1.4 seconds at the full 989 trillion per second.
+
+Real servers do not reach these limits. The ratio is what matters: about 0.14 ms per token read against 21 ms per token written. That is one reason output tokens are priced several times higher than input tokens (five times, for the models in the table above).
+
+**The rule that makes caching safe.** With causal attention, the keys and values of the first *n* tokens depend only on those *n* tokens and the model. Anything added later cannot change them. So any two requests with the same first *n* tokens can share the work. The rule also shows the limit: change token 5, and everything from token 5 onward must be recomputed, even if the text after it is the same. The same paragraph at a different position cannot be reused either, because its position and everything before it went into its keys and values.
+
+**The price is memory.** Each token's keys and values must be kept for every layer:
+
+`bytes per token = 2 × layers × KV heads × head size × bytes per number`
+
+The 2 is for key plus value. For a model shaped like Llama 3 70B (80 layers, 8 KV heads, 128 numbers per head, 2 bytes each) that is 2 × 80 × 8 × 128 × 2 = 327,680 bytes, or 320 KiB *per token*. A 100,000-token conversation needs about 30.5 GiB. Sixty-four of them would need nearly 2 TiB. This is why servers share and evict caches, move them out to ordinary memory or disk (*KV offloading*, for example with LMCache), pause some requests when memory runs out (*preemption*), and let cached prompts expire.
+
+(That model already saves memory: several query heads share one key and value head, a design called **grouped-query attention**.)
 
 ### 5 · 🏗️ How it works internally
 
 ```mermaid
 flowchart TD
-    T0["Prefix Layer 1: Sorted Tools<br/>Block/Edge 0 (CACHE HIT)"] --> T1["Prefix Layer 2: Static System<br/>Block/Edge 1 (CACHE HIT)"]
-    T1 --> T2["Turn 1 User + Tool Call<br/>Block/Edge 2 (CACHE HIT)"]
-    T2 --> T3["Turn 2 Tool Result (NEW)<br/>Uncached Suffix (MISS -> Prefill)"]
-    T1 -. "Other Session (Edited System)" .-> T2B["Alt System + Session<br/>Reuses Tools Only!"]
-    T3 --> DEC["Autoregressive Decode<br/>Reads Cached + New KV Pages"]
+    A["Request arrives as tokens"] --> B{"Does its beginning<br/>match saved work?"}
+    B -->|"yes"| C["Reuse saved keys and values"]
+    B -->|"no"| D["Read the whole prompt"]
+    C --> E["Read only the new part"]
+    D --> F["Write one token at a time"]
+    E --> F
 ```
 
-Inside modern serving engines and commercial APIs, four details govern whether your agent hits or misses the cache:
-1. **Tokenization & Alignment:** Incoming messages + tool schemas render through a chat template into flat `token_ids`. In hash-based **vLLM APC**, only full `block_size` pages are hashed; in tree-based **SGLang RadixAttention**, edges match arbitrary token-prefix boundaries aligned to page granularity.
-2. **Causal Position Disambiguation:** Chaining parent block hashes in vLLM APC (or walking from the radix root in SGLang) guarantees that an identical 64-token paragraph appearing at position `512` vs. position `1024`—which carries different RoPE rotary angles and different causal histories—never falsely aliases.
-3. **Suffix-Only Prefill:** Matched prefix KV pages map straight into the request's block table in microseconds; **only the uncached suffix** `tokens[matched_len : total_len]` enters the compute-bound GPU prefill kernel before decode begins.
-4. **Provider Render Order & Billing (`Tools → System → Messages`):** Anthropic renders prompt prefixes in strict **`tools` → `system` → `messages`** order (supporting up to 4 explicit `cache_control: {"type": "ephemeral"}` breakpoints or automatic caching; `cache_read` costs **0.10×** base input price, while 5-minute `cache_creation` writes cost **1.25×**). Consequently, **editing `system` preserves your cached `tools` prefix, whereas adding/reordering a single tool invalidates `tools`, `system`, AND all `messages`!** OpenAI caches prefixes automatically in `128`-token increments above `1,024` tokens, routing matching prefixes to sticky replicas.
+Servers need to store caches of unpredictable length and find a matching beginning quickly. There are two well-known designs.
+
+**vLLM** borrows an idea from operating systems. Its **PagedAttention** splits the cache into small fixed blocks that can live anywhere in memory, with a table to find them, as virtual memory does with pages. That avoids reserving a huge continuous area for each request. For reuse, it gives each full block a fingerprint (a **hash**) computed from the block's tokens *and the previous block's fingerprint*. Because the fingerprints are chained, a block matches only if everything before it matches too. vLLM calls this **automatic prefix caching** (APC). Only full blocks are saved, so a few tokens at the end of a match are always processed again.
+
+**SGLang** uses **RadixAttention**: a tree in which each path from the root is a sequence of tokens. Requests that begin alike share a path and branch where they differ. When memory fills up, the least recently used branches are dropped.
+
+If you call a hosted API, you see the results of this and not the mechanism. The rules that matter there, as of December 2026:
+
+- **Anthropic** builds the prompt in the order tools, system, messages. A change to tools invalidates everything; a change to the system text keeps only the tools, provided a cache point was saved there. You turn caching on with `cache_control`, either once for the whole request (it follows the conversation) or at up to four chosen points. Entries live for five minutes from the last use, or one hour at a higher write price.
+- **Reads** cost 10% of the input price on many Claude models, 5% on Opus and Sonnet 5.5 and 5.6, and 2.5% on Fable 5.1 and 5.2. Writes cost 125% for five minutes and 200% for an hour.
+- **OpenAI** caches automatically. On GPT-5.6 and later you can also mark points explicitly; writes cost 125% for at least 30 minutes and reads 5% or 10%, depending on the model. Older models have no separate write charge.
+- **Short prompts are not cached at all.** The minimum on recent Claude models is 512 tokens and on GPT-5.6 and later 1,024. Some older Claude models need up to 4,096. You get no error, only zeros in the usage numbers.
+- **Anthropic looks back at most 20 positions** from a cache point for earlier saved work. If one turn adds many separate blocks, place a second cache point.
+
+A cached write is a bet. At 125% to write and 10% to read, using a prompt twice costs 135% instead of 200%, so it pays off on the first reuse. A prompt used only once costs 25% more than it needed to.
 
 ### 6 · 💻 Concrete Example (`🔴 Naive Cache-Busting Prompt` vs. `🟢 Prefix-Stable Block Cache Simulator`)
 
 ```python
 # fragment
-# 🔴 Buggy / Naive: busts KV block 0 on every turn AND scrambles tool key order
+# 🔴 Wrong: a new timestamp at the start, and tools in no fixed order
 def build_naive_agent_payload(user_goal: str, registered_tools: set, history: list) -> dict:
-    # 1. Millisecond timestamp at byte 0 invalidates 100% of downstream KV blocks!
     system_text = f"Current UTC time: {datetime.utcnow().isoformat()}\nYou are a Staff SRE agent."
-    # 2. Iterating over a set randomizes tool order across Python hash seeds / restarts
     tools_list = [tool.to_dict() for tool in registered_tools]
     return {"system": system_text, "tools": tools_list, "messages": history}
 ```
 
+The repaired version sorts the tools, keeps the instructions fixed, and puts the date in the first user message. It also simulates a block cache so you can watch reuse happen. For simplicity its blocks are 64 characters, where a real server uses tokens.
+
 ```python
-# 🟢 Production-Grade & Complete: canonical serialization + chained KV block cache simulator
+# 🟢 Stable serialization, plus a simulated block cache with chained fingerprints
 from __future__ import annotations
 
 import hashlib
@@ -190,7 +511,7 @@ class ChainedKVBlockCache:
         total_count = len(block_hashes)
         computed_count = total_count - cached_count
         hit_pct = round((cached_count / total_count) * 100.0, 1) if total_count else 0.0
-        # Anthropic 5-min ephemeral billing: cache_read = 0.10x, cache_creation write = 1.25x
+        # 0.10 and 1.25 are common read and write multipliers; newer models may read at 0.05 or 0.025
         cost_units = round(cached_count * 0.10 + computed_count * 1.25, 2)
         return CacheTurnMetrics(
             turn_number=turn_number,
@@ -229,7 +550,7 @@ if __name__ == "__main__":
         "read_logs": {"name": "read_logs", "params": {"service": "string", "limit": "int"}},
     }
     trajectory: List[Dict[str, Any]] = [
-        {"role": "user", "content": "Investigate elevated 502 errors on checkout-api. Current date: 2026-11-26."}
+        {"role": "user", "content": "Investigate elevated 502 errors on checkout-api. Current date: 2026-12-27."}
     ]
 
     turn1_metrics = kv_cache.run_prefill(
@@ -252,90 +573,116 @@ if __name__ == "__main__":
 
 ### 7 · 🔍 Step-by-Step Dry Run / State Trace
 
-Notice where the dynamic date (`Current date: 2026-11-26`) was placed in the `🟢` code above: at the **tail** of the initial `user` message rather than inside `system_rules`, preserving cross-session reuse of `1_tools + 2_system` and 100% intra-session prefix reuse across Turns 1–3 (even accounting for the `1.25×` ephemeral cache-write fee):
-
-| Turn | Appended Payload | `total_blocks` (`64 B`) | `cached_blocks` (`0.10×`) | `computed_blocks` (`1.25×`) | `hit_rate_pct` | `effective_cost_units` (vs. `1.0×` uncached) | Why this transition holds |
+| Call | Added | Full blocks | Reused | New | Hit rate | Cost in block units |
 |---:|---|---:|---:|---:|---:|---|
-| **1** | Sorted `1_tools` + `2_system` + initial `user` prompt | `6` | `0` | `6` | `0.0%` | `7.50` (vs. `6.0`) | Cold write pays `1.25×` once to populate chained hashes `0..5` (`384 B` of `408 B`). |
-| **2** | Append `assistant(query_metrics)` + `tool` result | `9` | `6` | `3` | `66.7%` | `4.35` (vs. `9.0`) | All `6` full blocks (`0..5`) hit at `0.10×`; only `3` new suffix blocks (`6..8`) write at `1.25×`! |
-| **3** | Append `assistant(read_logs)` + `tool` result | `11` | `9` | `2` | `81.8%` | `3.40` (vs. `11.0`) | Blocks `0..8` (`576 B`) read from HBM at `0.10×`; break-even passed on Turn 2 and approaches ~`75–85%` net savings by Turn 10! |
+| 1 | Tools, instructions, question | 6 | 0 | 6 | 0% | 6 × 1.25 = 7.50 (6.00 without caching) |
+| 2 | First tool call and result | 9 | 6 | 3 | 66.7% | 6 × 0.10 + 3 × 1.25 = 4.35 (9.00) |
+| 3 | Second tool call and result | 11 | 9 | 2 | 81.8% | 9 × 0.10 + 2 × 1.25 = 3.40 (11.00) |
+
+The first call is dearer than having no cache. By the end of the second you are ahead: 11.85 against 15.00. After three the totals are 15.25 against 26.00. Characters that do not fill a whole block are left out of this simulation; a real bill charges for them too.
+
+To see the failure, add `import time` and replace `system_rules` with `str(time.time()) + system_rules` in the three calls. Reuse drops to 2 blocks on calls 2 and 3. Those two hold the tool list, which comes before the changed text; everything after it is processed again.
 
 ### 8 · ⚠️ Caveats & production gotchas
-- **Dynamic MCP tool injection mid-session busts the whole history:** Because `tools` sits at layer `1_tools` (**ahead** of `system` and `messages`), dynamically adding or removing tool schemas on Turn 5 invalidates `tools`, `system`, **and** Turns 1–4! Keep the active tool list static per session, or use Anthropic's **Tool Search Tool (`defer_loading: true`)** / subagent delegation so deferred MCP schemas load on demand without busting the root tool prefix.
-- **TTL eviction during human-in-the-loop pauses:** Ephemeral KV caches typically expire after **5 minutes** of inactivity (with optional 1-hour extended cache tiers on supported providers). If an agent pauses 8 minutes waiting for human approval, the next turn pays a full cache-write prefill again.
-- **Load-balancer prefix affinity:** In self-hosted multi-replica vLLM/SGLang clusters, round-robin routing scatters turns across GPUs that do not share HBM. Use **prefix-aware consistent hashing** (e.g., SGLang Router / vLLM production-stack router or LMCache KV offloading) so sessions stick to warm replicas.
+
+- **Adding a tool mid-conversation changes the very start of the prompt.** Keep the tool list fixed during a run, or use a provider's tool search feature, which adds definitions later without disturbing the beginning (chapter 04).
+- **Waiting for a person outlasts the cache.** If approval takes eight minutes and the lifetime is five, the next call pays the full write price again. Use a longer lifetime for steps you expect to be slow.
+- **Changing settings can count as changing the prompt.** On some models, switching the thinking mode, effort level or output format alters the hidden prompt text and causes a miss.
+- **Editing history can now fail outright.** On recent Claude models a thinking block is tied to everything before it. Change an earlier message and the request may be rejected with a 400 error, not merely cost more.
+- **On your own servers, send a conversation back to the same machine.** A cache lives on one GPU server. Ordinary round-robin load balancing scatters a conversation across machines that do not have it. Use a router that takes the prompt's beginning into account.
+- **Start parallel requests after the first reply begins.** Saved work becomes available only then. Ten identical requests fired together all pay for the write.
 
 ### 9 · 🧠 Misconceptions
 
-| Common belief | What is actually true |
-|---|---|
-| *"Sending fewer input tokens by trimming old messages every turn saves money."* | Trimming Turn 1 on every step shifts every subsequent token index, turning 90%-discounted `cache_read` tokens into 100%-priced uncached tokens—costing **more** money and latency than append-only growth! |
-| *"Batching speeds up a single user's token streaming speed."* | Continuous batching increases *cluster throughput* (tokens/sec across users) by amortizing HBM weight reads across `B` requests, slightly *increasing* per-token inter-token latency (ITL) once compute saturates. |
-| *"Prefix caching is lossy or approximate like semantic caching."* | GPU KV prefix caching is **mathematically exact** (up to tiny floating-point GEMM tile non-determinism); semantic caching returns canned answers via embedding similarity and is completely unrelated. |
+**"Trimming old messages every turn saves money."** It depends on the sizes. Suppose a 40,000-token history is fully cached at 5% of the input price: reading it costs the same as 2,000 fresh tokens. Cutting it to 30,000 by removing an early message means everything after the cut, perhaps 28,000 tokens, is processed again at full price or more. Cutting a lot, rarely, is worthwhile. Cutting a little, often, is not.
+
+**"Processing users together makes each answer faster."** **Batching** lets one pass over the weights serve many users, so the server's total output rises. Each individual user may see tokens arrive slightly more slowly.
+
+**"Prompt caching is approximate, like semantic caching."** Prompt caching reuses exact intermediate results for exactly matching text; the model still generates a fresh answer. A *semantic cache* returns a stored answer to a merely similar question. That is a different technique with different risks.
 
 ### 10 · ✅/❌ Pros, cons & when to use / avoid
-- **✅ Use prefix-stable prompt engineering everywhere:** Multi-turn tool loops, coding harnesses, RAG pipelines with shared system corpora, and high-QPS batch evaluators sharing few-shot rubrics.
-- **🚫 Avoid breaking prefix stability with:** Per-turn RAG injections jammed into `system` messages (append retrieved chunks as `tool_result` or late `user` context blocks instead) or per-turn tool-list pruning.
-- **⚖️ What you pay:** Keeping the full static toolset in the prefix consumes a fixed baseline of cached tokens per turn (cheap at 0.1× read cost, provided tool count stays clean enough to avoid model tool-selection confusion—see `04-model-context-protocol-mcp-and-connectors.md`).
+
+Stable beginnings help any repeated prompt: tool loops, document question-answering, or a grader applying the same rubric to a thousand answers. They cost you a little flexibility, since you cannot tailor the tool list or instructions on every turn.
+
+When per-request material is needed, such as search results or the date, put it in the latest message or a tool result. Skip caching for a prompt you will send once.
+
+Speed has other levers, worth recognising when you talk to an infrastructure team. **Quantisation** stores weights or caches with fewer bits, which halves the reading at some risk to quality. **Speculative decoding** has a small model guess several tokens that the large one checks in a single pass; good guesses save time and bad ones are discarded, so the output is unaffected in principle. **Continuous batching** lets new requests join and finished ones leave at every step instead of waiting for a whole group.
 
 ### 11 · 🔍 How to observe it & 📚 Primary references
-- **Verify it live:** Log `response.usage.cache_read_input_tokens` and `cache_creation_input_tokens` (Anthropic) or `usage.prompt_tokens_details.cached_tokens` (OpenAI) on every turn. Alert in OpenTelemetry whenever `turn_index >= 2` and `cached_tokens / input_tokens < 0.70`—you almost certainly introduced a non-deterministic field in your tool or system serializer. On self-hosted vLLM, scrape Prometheus `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries` counters (note: metric names carry or omit `_total` depending on vLLM v0.x vs. v1 Prometheus exporter configuration).
-- **Primary references:**
-  - Kwon et al., [*Efficient Memory Management for Large Language Model Serving with PagedAttention* (`arXiv:2309.06180`)](https://arxiv.org/abs/2309.06180) — establishes virtual-memory block tables for KV caches in vLLM.
-  - Zheng et al., [*SGLang: Efficient Execution of Structured Language Model Programs* (`arXiv:2312.07104`)](https://arxiv.org/abs/2312.07104) — introduces RadixAttention automatic tree-based KV reuse across multi-turn programs.
-  - [Anthropic Prompt Caching Documentation](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching) & [OpenAI Prompt Caching Guide](https://platform.openai.com/docs/guides/prompt-caching) — breakpoint ordering, minimum token thresholds, and TTL rules.
+
+Record four numbers per call: tokens read from cache, tokens written, tokens processed fresh, and tokens output. Record two times: **time to first token** (TTFT), which reflects prefill and queueing, and the time between tokens, which reflects decode.
+
+Be careful with names. In Anthropic's response, `input_tokens` counts only the part *not* covered by the cache, so the hit rate is `cache_read ÷ (cache_read + cache_creation + input)`. In OpenAI's Responses API the cached count, `input_tokens_details.cached_tokens`, is *included* in the total, with `cache_write_tokens` beside it on newer models. Chat Completions calls it `prompt_tokens_details.cached_tokens`. After the second call of a conversation, a hit rate below about 70% deserves a look: save two consecutive requests and find the first byte where they differ.
+
+If you run vLLM yourself, compare its `prefix_cache_hits` and `prefix_cache_queries` metrics (the exact names vary a little by version).
+
+- [Anthropic: prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) and [OpenAI: prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching) — current rules and prices.
+- Kwon et al., [*Efficient Memory Management for Large Language Model Serving with PagedAttention*](https://arxiv.org/abs/2309.06180) — the vLLM paper.
+- Zheng et al., [*SGLang: Efficient Execution of Structured Language Model Programs*](https://arxiv.org/abs/2312.07104) — RadixAttention.
+
+So far the model has been free to write any token it likes. The next question is what happens when your program needs the output in an exact shape.
 
 ---
 
 ## Structured Outputs & Constrained Decoding Internals
 
 ### 1 · In one line
-🟢 **Do this (`✅ Canonical`):** **Use constrained decoding (`strict: true` / CFG token masks) to eliminate syntax parse errors at the wire boundary, while designing schemas with reasoning fields *first*, explicit nullable/abstention escape hatches, and zero reliance on grammar masks for factual truth.**
+
+🟢 **Do this (`✅ Canonical`):** let the server enforce the *shape* of the output, give the model an honest way to say "not known", and check the *facts* yourself.
 
 ### 2 · 🌍 Real-world analogy
-> Constrained decoding is like typing on an **ATM keypad while entering a 4-digit PIN**: the physical letter keys (`A–Z`) are electrically disconnected (`-∞`), so it is *mechanically impossible* to type `"HELLO"` instead of 4 digits. Yet disconnecting the letter keys does nothing to guarantee that the 4 digits you press are actually *your* PIN! Worse, if the ATM screen has no `"Cancel"` button (`null` / `"UNKNOWN"` enum), a confused user is forced to mash *some* 4-digit number just to exit the screen.
+
+A date picker in an Android form makes it impossible to type "next Tuesday-ish". It does not make the date correct. And if the form has no "I don't know" option, a hurried user picks any date to get past it. Constrained output behaves the same way.
 
 ### 3 · The problem it solves
-Before logit-level grammar masking, "JSON mode" meant begging the model in prose (*"Respond ONLY in valid JSON, no markdown backticks!"*) and running regex extraction + LLM-retry loops whenever a stray unescaped quote, trailing comma, or missing required field broke `json.loads`:
 
-| Naive / unconstrained approach | Production failure mode |
-|---|---|
-| **Prompt-only JSON + `json.loads()` retry loop** | Tail-latency p99 explodes (`2–3×` decode time on retries); unescaped newlines inside code/SQL arguments still slip through under long-context distraction. |
-| **Putting `is_approved: bool` as the first JSON key before `rationale: str`** | Autoregressive causal locking: once token `"true"` is sampled at index 4, the model spends the next 150 tokens *rationalizing* its premature boolean choice instead of reasoning toward a conclusion! |
-| **Dynamic per-request JSON schemas with 400-branch `anyOf` unions** | Cold-start CFG-to-automaton compilation stalls the inference thread for hundreds of milliseconds to seconds before token `0` can be sampled. |
+The early approach was to plead: *"Reply only with valid JSON."* Usually it worked. Sometimes the model added a friendly sentence, wrapped the JSON in Markdown, or left out a field. Teams wrote clean-up code and retried, and each retry cost another full generation.
+
+Step 5 showed that the model scores every token before one is picked. That is the moment to step in: remove the tokens that would break the format, and pick from the rest.
 
 ### 4 · Why it was designed this way (forcing constraint & invariant)
-- **The forcing constraint (Subword Tokenization vs. Character Grammars):** JSON Schema defines valid strings at the *character* level, whereas LLMs emit *subword BPE tokens* from a vocabulary `|V| ≈ 100,000–200,000` where a single token like `'": ['` advances multiple JSON parser states simultaneously, and whitespace/escaped Unicode sequences have dozens of valid tokenizations. Naively running a full CFG parser across all `128,000` vocabulary tokens at every `15 ms` decode step would stall the GPU!
-- **The invariant (Prefix-Viable Automaton Masking):** **At every decode step `t` in parser state `S_t`, token `id ∈ V` is unmasked (`mask[id] = 0`) if and only if concatenating `detokenize(id)` to the generated byte buffer admits at least one valid completion reaching an accepting state of the compiled JSON Schema grammar; otherwise `logits[id] = -∞`.**
-- **How `xgrammar` and `outlines` make this `< 50 μs` per step:** Context-independent tokens (whose validity depends only on the current FSM lexical state, not the full pushdown nesting stack) account for >99% of checks and are precomputed into compact **32-bit packed vocabulary bitmasks** ahead of time. During decode, only context-dependent boundary tokens (`}`, `]`) consult the runtime Pushdown Automaton (PDA) stack, and when only one structural continuation is legal (e.g., `{"user_id":`), engines can fast-forward ("jump-forward decoding") deterministic constant tokens without running extra choices.
+
+The rule is simple to state. **A token is allowed only if, after adding it, the text could still be completed into something valid.** Every other token's logit is set to minus infinity. Since *e* to minus infinity is zero, softmax gives it no chance at all.
+
+The difficulty is speed. JSON rules are written in characters, while the model writes tokens, and one token such as `": ["` can cross several JSON positions at once. Checking 200,000 tokens against a grammar for every token written would be far too slow.
+
+Engines therefore do most of the work ahead of time. They compile the schema into a machine with **states** ("inside a string", "expecting a comma"). For each state they store a **mask**: one bit per vocabulary token saying allowed or not. A simple state machine cannot count nested brackets, so a small stack keeps track of which brackets are open. In the XGrammar paper, fewer than 1% of tokens in a JSON grammar needed that stack at run time; the rest could be decided in advance.
+
+When only one continuation is possible, such as the fixed text `"invoice_id":`, some engines insert it without asking the model at all. This is called **jump-forward decoding**.
+
+In papers you will meet the terms **context-free grammar** (CFG) for rules that allow nesting, as JSON does, and **pushdown automaton** (PDA) for a state machine with a stack.
 
 ### 5 · 🏗️ How it works internally
 
 ```mermaid
 flowchart LR
-    JS["JSON Schema<br/>(strict: true)"] --> CFG["CFG / Pushdown<br/>Automaton Compiler"]
-    CFG --> BM["Packed Bitmask Cache<br/>(State -> Valid Token IDs)"]
-    DEC["Transformer Forward<br/>Raw Logits (vocab = 128K)"] --> ADD["Apply Token Mask:<br/>Disallowed Logits = -inf"]
-    BM --> ADD
-    ADD --> SM["Softmax:<br/>Renormalize Remaining Mass"]
-    SM --> ADV["Sample Token +<br/>Advance PDA State"]
+    JS["JSON Schema"] --> CMP["Compile once:<br/>states and masks"]
+    CMP --> MASK["Mask for the<br/>current state"]
+    MODEL["Model scores<br/>every token"] --> ADD["Disallowed scores<br/>become minus infinity"]
+    MASK --> ADD
+    ADD --> SM["Softmax over<br/>what is left"]
+    SM --> NEXT["Pick a token,<br/>move to the next state"]
+    NEXT --> MASK
 ```
 
-Notice what happens mathematically inside `Softmax` (`P(t_i) = exp(z_i) / ∑_{j ∈ Valid} exp(z_j)`):
-- Suppose unconstrained raw probabilities at a required `"customer_id": ` field are `0.85` for `"null"` (because no customer ID appeared in the source email!) and `0.001` for `"cust_12345"`.
-- If your JSON Schema typed `customer_id` as non-nullable `{"type": "string", "pattern": "^cust_[0-9]{5}$"}`, `"null"` receives `z = -∞` (`exp(-∞) = 0`).
-- Softmax **renormalizes** the tiny `0.001` mass across matching digit tokens until it sums to `1.00`, *guaranteeing* that the model fabricates a plausible-looking `"cust_12345"` with 100% syntactic validity!
+Now for the trap. Suppose an email mentions no customer number, and your schema requires one matching `cust_` and five digits. Left to itself, the model would give 85% to `null` and 0.1% to starting a number. `null` is not allowed, so its share becomes zero. Softmax then stretches what remains to add up to 100%. That 0.1% might become 99%, and the model writes `cust_12345`. The format is perfect and the number is invented. The schema did not merely fail to prevent this. It *caused* it.
+
+The repair is to make "unknown" a legal value: `{"type": ["string", "null"]}`, or an extra option such as `"INSUFFICIENT_EVIDENCE"`.
+
+**Field order matters as well**, because of causal attention. The model writes fields from first to last and cannot look ahead. If `escalate` comes before `evidence`, it commits to true or false first, and then writes evidence that fits. Put evidence first and the conclusion after it. A model that thinks before answering suffers less from this, but the order costs nothing.
 
 ### 6 · 💻 Concrete Example (`🔴 Schema-Induced Hallucination` vs. `🟢 FSM Logit-Mask Engine & Safe Schema`)
 
+A **CVE** is a public ID for a known security flaw, such as `CVE-2026-9999`. This schema demands one even when there is none, and asks for the decision before the evidence:
+
 ```python
 # fragment
-# 🔴 Buggy / Naive: verdict precedes reasoning + no null/UNKNOWN escape hatch
+# 🔴 Wrong: the decision comes first, and "no CVE" cannot be expressed
 BAD_TRIAGE_SCHEMA = {
     "type": "object",
     "properties": {
-        "escalate_immediately": {"type": "boolean"},       # Sampled BEFORE reading/citing evidence!
-        "matched_cve_id": {"type": "string"},              # Forces hallucinated CVE when none exists!
+        "escalate_immediately": {"type": "boolean"},
+        "matched_cve_id": {"type": "string"},
         "supporting_quote": {"type": "string"},
     },
     "required": ["escalate_immediately", "matched_cve_id", "supporting_quote"],
@@ -343,8 +690,10 @@ BAD_TRIAGE_SCHEMA = {
 }
 ```
 
+The next program is a tiny constrained decoder with a seven-token vocabulary and invented logits. "FSM" stands for finite-state machine, the machine with states described above. Its schema allows `null`.
+
 ```python
-# 🟢 Production-Grade & Complete: deterministic FSM token-mask engine + probability trace
+# 🟢 Complete example: deterministic FSM token-mask engine + probability trace
 from __future__ import annotations
 
 import math
@@ -445,108 +794,138 @@ if __name__ == "__main__":
 
 ### 7 · 🔍 Step-by-Step Dry Run / State Trace
 
-Compare Step 0 (where masking rescues broken Markdown fences cleanly) and Step 3 (where allowing `null}` preserves honest abstention; if `null}` were removed from `S3_CVE_VAL`, `"CVE-2026-9999"}` would jump from `0.026` raw probability to **`1.000`** post-mask probability!):
+The program prints `{"evidence":"timeout","cve":null}`. At each step the model has a favourite, and the mask may overrule it:
 
-| Step | `parser_state` | Top Unconstrained Token (`prob`) | Allowed Tokens by FSM | Sampled Token (`post_mask_prob`) | Why this transition is valid |
-|---:|---|---|---|---|---|
-| **0** | `S0_START` | `` ```json\n `` (`0.857`) | `('{"evidence":',)` | `'{"evidence":'` (`1.000`) | Strips conversational Markdown wrapper without retrying. |
-| **1** | `S1_EVIDENCE_VAL` | `'"timeout",'` (`0.993`) | `('"timeout",',)` | `'"timeout",'` (`1.000`) | Evidence extracted *before* downstream classification keys. |
-| **2** | `S2_CVE_KEY` | `'"cve":'` (`0.997`) | `('"cve":',)` | `'"cve":'` (`1.000`) | Deterministic structural transition (`jump-forward` candidate). |
-| **3** | `S3_CVE_VAL` | `'null}'` (`0.856`) | `('"CVE-2026-9999"}', 'null}')` | `'null}'` (`0.971`) | `"UNKNOWN"` (`0.116` raw) is masked out; nullable schema prevents forced CVE fabrication. |
+| Step | Model's favourite | Allowed here | Chosen |
+|---:|---|---|---|
+| 0 | a Markdown fence (0.857) | only `{"evidence":` | `{"evidence":` (1.000) |
+| 1 | `"timeout",` (0.993) | only `"timeout",` | `"timeout",` (1.000) |
+| 2 | `"cve":` (0.997) | only `"cve":` | `"cve":` (1.000) |
+| 3 | `null}` (0.856) | `null}` or the CVE | `null}` (0.971) |
+
+At step 0 the mask does what you want: it removes a chatty wrapper. At step 3 the model wanted `null` and was free to say so.
+
+Now delete `"null}": "S4_ACCEPT"` from the state `S3_CVE_VAL` and run it again. The output becomes `{"evidence":"timeout","cve":"CVE-2026-9999"}`. A token the model gave 2.6% now gets 100%, and nothing in the output warns you.
 
 ### 8 · ⚠️ Caveats & production gotchas
-- **First-request grammar compilation latency:** Providers compile your `response_format` / `strict: true` tool schema into a cached automaton keyed by schema hash. The **first** call with a newly generated schema can incur `200 ms – 3 s` of compilation overhead; mutating enum lists per user (e.g., stuffing a user's 200 folder names into a JSON Schema `enum` on every request!) triggers cold grammar compilation on **every single call**. Pass dynamic entity lists in the prompt context and validate in application code instead.
-- **Provider-specific JSON Schema subset limits:** Allowed validation keywords depend on each provider's grammar compiler: OpenAI Structured Outputs now supports string `pattern`/`format`, numeric `minimum`/`maximum`/`multipleOf`, and array `minItems`/`maxItems`, whereas Anthropic's `strict: true` grammar subset remains narrower (rejecting numeric/array range bounds, recursive references, and lookaround/backreference regexes). Under the hood, intersecting automata causes **multiplicative** (`M × N`) product-state growth that compounds rapidly when stacking multiple simultaneous pattern/length constraints—keep structural types in JSON Schema and complex cross-field/domain invariants (`amount > 0`, `start_date < end_date`) in Pydantic/application validators.
-- **"JSON Tax" on reasoning when `thinking` is disabled:** Forcing token `0` into `{` forbids chain-of-thought unless either (a) the model uses native `thinking` / reasoning tokens prior to output, or (b) your schema places a `scratchpad_reasoning: str` field first (`Tam et al., arXiv:2408.02442`).
+
+- **The first request with a new schema is slower**, because it has to be compiled. Later ones reuse the result. If you put each customer's 200 folder names into the schema as a list of options, every customer needs a new compilation. Keep the schema fixed, ask for plain text, and check it against the list in your code.
+- **Providers accept different subsets of JSON Schema.** As of December 2026, OpenAI enforces number ranges, array lengths and text patterns. Anthropic rejects number ranges and recursive schemas, supports `minItems` only for 0 and 1, and accepts `minLength` and `maxLength` *without enforcing them*. Check important limits yourself whichever provider you use.
+- **Stacked constraints get expensive.** Combining two rules on the same text can need up to one state for every *pair* of their states, so sizes multiply. A long pattern plus a length limit can compile slowly or be refused. Keep the schema to structure, and check business rules such as `start_date < end_date` in code.
+- **Optional fields work differently.** OpenAI's strict mode wants every property listed as required and expresses "optional" as "may be null".
+- **A guarantee has exceptions.** A refusal, or a reply cut off at `max_tokens`, does not match the schema. Look at the stop reason first.
+- **Strict formats can hurt reasoning.** If the very first token must be `{`, a model without a separate thinking phase has nowhere to work the problem out. Tam et al. measured lower reasoning scores under strict formats. Use a thinking model, or make the first field a place to reason.
 
 ### 9 · 🧠 Misconceptions
 
-| Common belief | What is actually true |
-|---|---|
-| *"`strict: true` makes tool calls safe to execute directly against SQL/production."* | `strict: true` guarantees `{"user_id": "usr_99", "action": "delete"}` parses as typed JSON—it does **zero** authorization, ownership, or semantic correctness validation. |
-| *"Adding `optional` fields in `strict: true` means omitting them from `required`."* | OpenAI's strict compiler requires **every** property to appear in `required`, modeling optionality via nullable union types `{"type": ["string", "null"]}` so key transition order stays deterministic. |
-| *"Grammar masking slows down every token by 20%."* | With compiled bitmasks (`xgrammar`), per-token GPU mask application takes microseconds (<1% decode overhead), and skipping constant JSON punctuation can actually *speed up* structured decode. |
+**"`strict: true` makes a tool call safe to run."** It ensures `{"user_id": "usr_99", "action": "delete"}` is well formed. Whether this person may delete that user is for your code to decide.
+
+**"Masking makes generation slow."** With compiled masks, the check per token is tiny beside the model's own work, and inserting fixed text can even save time.
 
 ### 10 · ✅/❌ Pros, cons & when to use / avoid
-- **✅ Use constrained decoding when:** Emitting typed API/DB payloads, routing classifications, UI component props, or strict `tool_use` parameter envelopes.
-- **🚫 Avoid / relax strict grammar when:** Generating large code diffs or multi-file Markdown documents inside JSON string fields—escaping thousands of `\"` and `\n` characters inside a JSON string adds token bloat and increases escaping-induced syntax errors inside the embedded code! Prefer raw fenced code blocks or line-oriented patch formats (`apply_patch`) for heavy code edits.
-- **⚖️ What you pay:** Static schema compilation constraints, verbose nullable-field boilerplate, and silent semantic coercion if you forget `"UNKNOWN"` / `null` variants.
+
+Use it whenever a program reads the output: tool arguments, classifications, extracted fields.
+
+Avoid putting large pieces of code inside JSON strings. Every quote and line break must be escaped, which adds tokens and mistakes. For code changes, prefer a tool that takes a small old text and new text (chapter 06), or a plain-text patch format such as Codex CLI's `apply_patch`.
 
 ### 11 · 🔍 How to observe it & 📚 Primary references
-- **Verify it live:** Measure cold vs. warm TTFT latency when changing one property name in a `strict: true` schema to observe the first-call grammar-compilation delta directly. On self-hosted vLLM v0.8+/v1, select the backend explicitly via `--structured-outputs-config.backend xgrammar` (which superseded legacy `--guided-decoding-backend`) and compare first-request vs. cached-schema request latency in trace spans.
-- **Primary references:**
-  - Dong et al., [*XGrammar: Flexible and Efficient Structured Generation Engine for Large Language Models* (`arXiv:2411.15100`)](https://arxiv.org/abs/2411.15100) — pushdown automaton byte-level bitmask splitting between context-independent and context-dependent tokens.
-  - Willard & Louf, [*Efficient Guided Generation for Large Language Models* (`arXiv:2307.09702`)](https://arxiv.org/abs/2307.09702) — foundational `Outlines` finite-state machine indexing over subword vocabularies.
-  - Tam et al., [*Let Me Speak Freely? A Study on the Impact of Format Restrictions on Performance of Large Language Models* (`arXiv:2408.02442`)](https://arxiv.org/abs/2408.02442) — empirical quantification of reasoning degradation when format constraints suppress intermediate deliberation.
+
+Compare the time to first token for the first and second request with a new schema to see the compilation cost. Track two error rates separately: output that does not parse, which should be near zero, and output that parses but is wrong, which the schema cannot show you. Only checked examples reveal the second (chapter 09).
+
+- Dong et al., [*XGrammar: Flexible and Efficient Structured Generation Engine for Large Language Models*](https://arxiv.org/abs/2411.15100).
+- Willard & Louf, [*Efficient Guided Generation for Large Language Models*](https://arxiv.org/abs/2307.09702) — the state-machine approach behind Outlines.
+- Tam et al., [*Let Me Speak Freely?*](https://arxiv.org/abs/2408.02442) — the effect of strict formats on reasoning.
+- [Anthropic: structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs) and [OpenAI: structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs) — current schema rules.
+
+Valid arguments are one half of a good tool call. The other half is the exchange around it.
 
 ---
 
 ## Action Protocols: Native Tool Calling vs. ReAct vs. CodeAct & Interleaved Thinking
 
 ### 1 · In one line
-🟠 **Depends (`✅ Canonical` default + `CodeAct` upgrade):** **Use native wire-level `tool_use`/`tool_result` with strict `stop_reason` checks and preserved `thinking` blocks for atomic API operations, and graduate to sandboxed `CodeAct` (executable Python/JS) whenever a task requires loops, joins, or data filtering across multiple tool outputs.**
+
+🟠 **Depends:** use the provider's built-in tool calls by default, let the model write code in a sandbox when a task needs loops over many results, and always return the assistant's message unchanged.
 
 ### 2 · 🌍 Real-world analogy
-> **ReAct text parsing** is shouting orders over a crackly walkie-talkie and listening for the codeword `"Observation:"`—until someone quotes an email containing the word `"Observation:"` and cuts your sentence in half. **Native `tool_use`** is filling out a barcoded requisition slip with a unique tracking number (`tool_use_id`). **CodeAct** is handing an analyst a locked spreadsheet terminal so they can filter 10,000 rows in one script instead of mailing 10,000 individual requisition slips back and forth.
+
+Early agents shouted orders across a room and hoped nobody in the room used the same words. Built-in tool calls are numbered order slips. Letting the model write code is giving an analyst access to a spreadsheet, so that they can filter ten thousand rows themselves instead of sending ten thousand slips.
 
 ### 3 · The problem it solves
-Early agent loops (`2022–2023` string-based ReAct) concatenated `"Thought: ... Action: search[foo]"` and set `stop=["Observation:"]`. Three production failure classes forced the migration to native wire framing and executable code actions:
 
-| Action paradigm | How it works on the wire | Where it breaks or wins in production |
-|---|---|---|
-| **1. String ReAct (`Thought / Action / Observation`)** | Raw text prompt + regex parser + `stop=["Observation:"]` | **Fragile:** Prompt-injected `"Observation:"` strings in user data prematurely halt generation; multi-argument escaping fails constantly; no native parallel call IDs. |
-| **2. Native JSON `tool_use` / `tool_result`** | Special control tokens (`<\|python_tag\|>`, `<tool_call>`) trained via RL + FSM schema masking + paired `tool_use_id` | **Reliable for 1–8 discrete calls:** Typed, parallelizable, cleanly separated from user text—but **chatty** when looping over 50 items (`50` round-trips polluting the context window). |
-| **3. `CodeAct` (Executable Python / JS)** | Model emits executable code run inside an isolated container/V8 isolate exposing typed SDK bindings (`arXiv:2402.01030`) | **Compositional:** Loops, conditionals, retries, and `pandas`/`jq` aggregation execute in **1 LLM turn** without dumping intermediate 2 MB arrays into token RAM—at the cost of mandatory sandboxing. |
+There have been three main ways for a model to act.
+
+🔵 **ReAct as plain text (2022).** The model was asked to write `Thought:`, then `Action: search[...]`, and the program searched the text for those words and pasted the result after `Observation:`. The idea of alternating reasoning and action was influential and is still the heart of agents. The text format was fragile: an email containing the word "Observation:" could confuse the program, and arguments with quotes broke the parsing.
+
+**Built-in tool calls.** The model is trained to emit a separate, structured request with an ID, as you saw in step 9. Inside, special tokens mark it, such as Llama's `<|python_tag|>`. The boundaries are reliable, arguments can be typed, and several calls can be made at once. The weakness is volume. Checking 50 orders one at a time takes many trips and puts 50 results into the context.
+
+**Code as action**, often called **CodeAct** after the paper that studied it. The model writes a short program, your sandbox runs it, and only what the program prints goes back. Imagine finding 3 failing pull requests among 30. With separate calls, all 30 descriptions enter the context. With code, a ten-line loop reads all 30 and prints three lines. The CodeAct authors reported up to 30% fewer steps than JSON or text actions on their benchmarks. The price is that you are now running code written by a model, so you need a real sandbox.
 
 ### 4 · Why it was designed this way (forcing constraint & invariant)
-- **The forcing constraint (Round-Trip Token & Latency Amplification):** If an agent must inspect 30 GitHub PRs and summarize the 3 with failing CI, JSON `tool_use` either fires 30 sequential turns (`30 × 2.5 s = 75 s` + 30 full context prefills) or dumps 30 raw PR payloads into the context window. `CodeAct` writes a 12-line `asyncio.gather` Python loop inside a sandbox and prints *only* the 3 failing PR summaries (`400` tokens) back to `stdout`.
-- **The invariant (Bijective Tool-Turn Pairing & Cryptographic Thinking Continuity):** **Every `assistant` message ending with `stop_reason == "tool_use"` containing `K` `tool_use` blocks `(id_1, ..., id_K)` must be immediately followed by a `tool_result` frame supplying exactly `(id_1, ..., id_K)` before the next model invocation, and any preceding `thinking` block (plus its cryptographic `signature` / encrypted item) in that `assistant` turn must be replayed unmodified.**
-- **Why `stop_reason` checking and `thinking` replay are non-negotiable:**
-  1. **`max_tokens` truncation hazard:** When output generation hits `max_tokens` mid-tool-call, the wire response still contains partial `tool_use` metadata or half-streamed JSON, with `stop_reason == "max_tokens"` (Anthropic) or `finish_reason == "length"` (OpenAI). Executing that call runs corrupted or missing arguments!
-  2. **Signed Interleaved Thinking:** Frontier reasoning models—specifically **Claude 4+** (introduced via beta header `interleaved-thinking-2025-05-14`; note that Claude 3.7 Sonnet supported pre-response extended thinking, *not* interleaved thinking across tool results) and OpenAI o-series / GPT-5 encrypted reasoning items—interleave `thinking` blocks *between* tool results (`User -> Thinking_1 -> ToolCall_1 -> ToolResult_1 -> Thinking_2 -> ToolCall_2`). Anthropic attaches a cryptographic `signature` to `thinking` blocks to verify nobody tampered with the model's latent chain-of-thought; stripping or altering `thinking` blocks mid-tool-loop discards the model's active hypothesis tree or triggers `400` signature validation errors.
+
+The conversation is a sequence of text the model must be able to follow, so requests and results have to pair up. **If the assistant's message contains several tool calls, the next message must contain exactly one result for each of them.** Miss one, or add one with an unknown ID, and the API rejects the request.
+
+The second rule concerns **thinking**. Many current models write reasoning tokens before they act, and may think again after each tool result, which is called **interleaved thinking**. After a tool returns "timeout", the model can reconsider its plan instead of following the one it started with. The model remembers nothing between calls, so that reasoning survives only if you send it back.
+
+Providers do not want this text altered, so they protect it. Anthropic returns thinking blocks with a `signature`; OpenAI returns reasoning items with encrypted content when you do not store the conversation on their side. Treat both as sealed envelopes.
+
+As of December 2026 the details on Claude are:
+
+- Models from Opus 4.7 on use **adaptive thinking**: the model decides how much to think, and you steer it with an **effort** setting. The older `budget_tokens` setting is rejected with a 400 error. You will still find it in older code and articles.
+- Interleaving comes with adaptive thinking. The old beta header is needed only for a few older models.
+- From Opus 4.5 and Sonnet 4.6 on, thinking from earlier turns stays in the conversation by default. Some older models dropped it when a new user message arrived.
+- On the newest models each block is tied to everything before it, so editing the system prompt, tools or earlier messages can make the request fail.
 
 ### 5 · 🏗️ How it works internally
 
 ```mermaid
 sequenceDiagram
-    participant Host as "Agent Host Harness"
-    participant LLM as "Inference Server"
-    participant Tools as "Parallel Tool / Sandbox Pool"
-
-    Host->>LLM: "messages: [User] + thinking_budget"
-    LLM-->>Host: "stop_reason='tool_use'<br/>content=[thinking(sig), tool_use(id1), tool_use(id2)]"
-    Host->>Host: "Guard: stop_reason != 'max_tokens'"
-    Host->>Tools: "Parallel fan-out: exec id1 + exec id2"
-    Tools-->>Host: "res1 (ok), res2 (is_error=True)"
-    Host->>LLM: "Replay unmodified assistant: thinking + id1 + id2<br/>and user: tool_result id1 + tool_result id2"
-    LLM-->>Host: "stop_reason='end_turn'<br/>content=[thinking(sig2), text(final_answer)]"
+    participant H as Harness
+    participant M as Model
+    participant T as Tools
+    H->>M: question
+    M-->>H: thinking + tool call 1 + tool call 2
+    H->>H: check the stop reason
+    par
+        H->>T: run call 1
+    and
+        H->>T: run call 2
+    end
+    T-->>H: result 1 is fine, result 2 failed
+    H->>M: same assistant message + both results
+    M-->>H: thinking + answer
 ```
 
-Notice three critical wire-level mechanics in that sequence:
-1. **Parallel Fan-Out, Single Barrier Frame:** When the model emits `[tool_use(id1), tool_use(id2)]` in one assistant message, do **not** append `tool_result(id1)` followed by a new LLM turn before `id2` finishes! Both results must be coalesced into the **single** immediately following message (`role: "user"` list of `tool_result` blocks in Anthropic; contiguous `role: "tool"` messages matching `tool_call_id`s in OpenAI), or the API returns `400 Bad Request`.
-2. **Domain Errors Stay Inside `tool_result` (`is_error: true`):** If `exec(id2)` hits a `404` or invalid SQL column, catch the exception in the harness and return a `tool_result` block with `is_error=True` and a concise diagnostic message so `Thinking_2` can self-correct on the next turn instead of crashing the worker process.
-3. **`max_tokens` Includes `thinking` Budget:** If `max_tokens = 4,096` and the model spends `3,950` tokens inside its `thinking` block, only `146` tokens remain to serialize the `tool_use` JSON—causing instant truncation on large file edits! Size `max_tokens` strictly above `thinking_budget + max_expected_tool_payload`.
+Three details of that exchange matter in practice.
+
+**Return all results together.** Two calls in one message need both results in the next one. In Anthropic's format they are two blocks in a single `user` message. In the Chat Completions format they are two `tool` messages in a row. Do not call the model again while one is still running.
+
+**A failed tool is still a result.** Report it with `is_error: true` and a message that helps: "Order ORD-404 not found. Check the ID or search by email." The model can often recover. If you throw an exception instead, the other result is lost too.
+
+**Thinking uses the same allowance as the answer.** `max_tokens` covers both. If it is 4,096 and the model thinks for 3,950 tokens, 146 remain for the tool call, and a long argument will be cut in the middle. The reply then has `stop_reason: "max_tokens"`. Never run a tool call from a reply that was cut off.
 
 ### 6 · 💻 Concrete Example (`🔴 Truncation & Replay Bugs` vs. `🟢 Production Wire-Protocol Loop`)
 
 ```python
 # fragment
-# 🔴 Buggy / Naive: three production-breaking protocol bugs in 9 lines
+# 🔴 Three bugs in one small function
 async def buggy_tool_turn(llm_client, history: list) -> list:
     response = await llm_client.generate(history, max_tokens=2048)
-    # BUG 1: Never checks response.stop_reason == "max_tokens" (executes half-cut tool args!)
-    # BUG 2: Strips `thinking` blocks when appending assistant message -> loses latent reasoning!
+    # Bug 1: never checks whether the reply was cut off
+    # Bug 2: drops the thinking blocks from the history
     only_calls = [blk for blk in response.content if blk["type"] == "tool_use"]
     history.append({"role": "assistant", "content": only_calls})
     for call in only_calls:
-        # BUG 3: Sequential execution + uncaught tool exception aborts sibling tool_results!
+        # Bug 3: one failure stops the loop, and results arrive in separate messages
         output = await dispatch_tool(call["name"], call["input"])
         history.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": call["id"], "content": output}]})
     return history
 ```
 
+The repaired version uses prepared model replies, so it runs without an API key. `asyncio.gather` runs several operations at once and waits for all of them, like `awaitAll` on a list of Kotlin `async` jobs.
+
 ```python
-# 🟢 Production-Grade & Complete: stop_reason guard + signed thinking replay + parallel barrier
+# 🟢 Checks the stop reason, keeps thinking blocks, and returns all results together
 from __future__ import annotations
 
 import asyncio
@@ -623,6 +1002,9 @@ async def run_protocol_safe_agent(
                 *(execute_single_tool_safely(call, tool_registry) for call in tool_calls)
             )
             transcript.append({"role": "user", "content": list(tool_results)})
+            continue
+
+        raise RuntimeError(f"Turn {turn_idx}: unhandled stop reason '{frame.stop_reason}'")
 
     return transcript
 
@@ -664,112 +1046,184 @@ if __name__ == "__main__":
 
 ### 7 · 🔍 Step-by-Step Dry Run / State Trace
 
-Trace how `final_history` evolves across the two LLM frames above:
+It prints four lines, one per message in the final history:
 
-| `transcript` Index | Role | Wire Blocks Stored | Runtime Invariant Preserved |
-|---:|---|---|---|
-| **0** | `user` | `"Check status of ORD-100 and ORD-404."` | Clean session root. |
-| **1** | `assistant` | `[thinking(sig_9f2a), tool_use(call_01), tool_use(call_02)]` | `stop_reason != "max_tokens"` verified first; `thinking` + `signature` kept intact. |
-| **2** | `user` | `[tool_result(call_01, is_error=False), tool_result(call_02, is_error=True)]` | Both parallel calls settle into **one** message; `KeyError` on `ORD-404` converted to `is_error=True` instead of aborting `call_01`. |
-| **3** | `assistant` | `[thinking(sig_7c4b), text("ORD-100 is SHIPPED...")]` | Interleaved `thinking` sees `sig_9f2a` + structured error and synthesizes accurate answer (`end_turn`). |
+| Message | Role | What it holds |
+|---:|---|---|
+| 0 | user | The question |
+| 1 | assistant | One thinking block and two tool calls, kept exactly as received |
+| 2 | user | Two results in one message: ORD-100 is fine, ORD-404 is an error |
+| 3 | assistant | One thinking block and the final answer, which reports both |
+
+The failure of `ORD-404` did not affect `ORD-100`, and the model could mention it to the user. A cut-off reply, or any stop reason the loop does not know, raises an error instead of being ignored.
 
 ### 8 · ⚠️ Caveats & production gotchas
-- **Parallel tool calls + stateful side effects:** Models sometimes emit two parallel mutations that conflict (e.g., two `edit_file` calls with overlapping line numbers on the same file, or `create_branch` + `commit_file` in parallel assuming sequential ordering). Either execute mutating tools sequentially in declaration order on the same resource lock, or disable parallel tool calls (`disable_parallel_tool_use=True` / `parallel_tool_calls=False`) for non-commutative state mutations.
-- **`CodeAct` security boundary is hard isolation, never `exec()` in host Python:** Never run LLM-generated Python inside the orchestrator process (`restrictedpython` / AST blocklists are routinely bypassed via object-graph introspection). Always isolate `CodeAct` inside ephemeral microVMs (Firecracker / E2B / Modal), gVisor containers, or Wasm/Pyodide sandboxes with explicit network egress allowlists (covered in depth in `06-coding-agents-harnesses-and-sandboxes.md`).
-- **Streaming partial `tool_use` JSON deltas:** During SSE streaming (`input_json_delta`), intermediate JSON fragments are incomplete (`{"query": "SEL`). Never trigger side-effecting tools on partial stream chunks—accumulate deltas until `content_block_stop` and `message_delta.stop_reason` confirm completion.
+
+- **Parallel calls that change things can collide.** Two edits to the same file, or "create branch" and "commit to that branch", need an order. Run changing tools one after another, or turn parallel calls off for them.
+- **Do not act on half-received arguments.** When you stream a reply, arguments arrive in fragments such as `{"query": "SEL`. In Anthropic's stream these are `input_json_delta` events. Collect them until `content_block_stop`, then check the stop reason in the `message_delta` event before running anything.
+- **Handle every stop reason, not just three.** You may also see `stop_sequence` (a stop text you configured), a refusal (`refusal`, or `content_filter` elsewhere), or `model_context_window_exceeded`. Give unknown values a safe default: stop and report.
+- **Never run model-written code in your own process.** Filtering "dangerous" Python with a blocklist does not work, because the language offers too many ways around it. Use the sandboxes from chapter 06.
 
 ### 9 · 🧠 Misconceptions
 
-| Common belief | What is actually true |
-|---|---|
-| *"You should always strip `thinking` blocks after every step to save input tokens."* | **Hard rule inside a tool loop:** Stripping `thinking` blocks between `tool_use` and `tool_result` breaks interleaved reasoning continuity and violates assistant-turn integrity. **Across completed user turns (`🟠 Depends` on model version):** Earlier Claude 4 models automatically strip prior user-turn `thinking` blocks from active context, whereas **Claude Opus 4.5+** retains prior-turn `thinking` blocks in context by default to preserve KV prefix cache hits and multi-turn continuity! |
-| *"`CodeAct` replaces native JSON `tool_use` completely."* | Production harnesses combine both: native `tool_use` exposes a small set of clean primitives (`bash`/`python_sandbox`, `view_file`, `edit_file`), and the model uses the sandbox tool when data-processing loops are needed. |
-| *"Setting `temperature = 0` guarantees bit-for-bit identical tool calls."* | Floating-point non-associativity across dynamic GPU batch sizes and MoE expert routing means `temperature = 0` is *near*-deterministic, not cryptographically deterministic—harnesses must still handle variation cleanly. |
+**"Remove thinking to save tokens."** Inside a tool loop, removing it throws away the model's plan and may be rejected. Between separate tasks, use the provider's own clearing feature if you need the room.
+
+**"Code replaces tool calls."** Most harnesses combine them. Running code *is* a tool, next to a few others for reading and editing files.
+
+**"Temperature 0 gives identical tool calls every time."** Nearly, but not always, for the reason in step 5.
 
 ### 10 · ✅/❌ Pros, cons & when to use / avoid
 
-| Action Mechanism | ✅ Choose when | 🚫 Avoid when |
+| Approach | Good for | Avoid when |
 |---|---|---|
-| **Native `tool_use`** | Calling 1–10 typed external APIs, enforcing RBAC per tool name, or streaming structured UI cards. | Filtering/joining 500 records across 50 sequential pagination calls (causes context bloat). |
-| **Sandboxed `CodeAct`** | Data analysis, CSV/SQL/JSON transformations, math verification, or batch API scripting (`Anthropic Programmatic Tool Calling` / `Code Execution`). | You have no container/microVM sandbox or need strict per-endpoint human approval before each call. |
-| **String ReAct** | Tiny air-gapped base/open models lacking native tool-chat templates. | Any frontier model deployment—native `tool_use` strictly dominates reliability and security. |
+| Built-in tool calls | A handful of distinct actions; permissions per tool; approval of each action | One task needs dozens of similar calls |
+| Code in a sandbox | Filtering, joining, counting, many similar lookups | You have no sandbox, or each action needs its own approval |
+| ReAct as text | Models with no tool support | Any model that has built-in tool calls |
+
+A useful question: *does the model need to read the intermediate results, or only the final one?* If only the final one, code keeps the rest out of the context.
 
 ### 11 · 🔍 How to observe it & 📚 Primary references
-- **Verify it live:** Write an integration chaos test that forces `max_tokens=60` on a `write_file` tool call and verify your harness catches `stop_reason == "max_tokens"` (converting it into a retry or controlled error) rather than writing a half-truncated file to disk! Inspect OpenTelemetry `gen_ai.response.finish_reasons` histograms in production—any spike in `length`/`max_tokens` above `0.1%` indicates under-sized output/thinking budgets.
-- **Primary references:**
-  - Yao et al., [*ReAct: Synergizing Reasoning and Acting in Language Models* (`arXiv:2210.03629`)](https://arxiv.org/abs/2210.03629) — original interleaved reasoning + action trace formulation.
-  - Wang et al., [*Executable Code Actions Elicit Better LLM Agents (CodeAct)* (`arXiv:2402.01030`)](https://arxiv.org/abs/2402.01030) — demonstrates higher success rates and up to 30% fewer turns using executable Python actions over JSON/text actions.
-  - [Anthropic Extended & Interleaved Thinking Documentation](https://docs.anthropic.com/en/docs/build-with-claude/extended-thinking) & [Anthropic Code Execution / Programmatic Tool Use](https://www.anthropic.com/engineering/advanced-tool-use) — `thinking` block signatures, budget sizing, and code-orchestrated tool loops.
+
+Test the cut-off case on purpose. Set `max_tokens` very low on a task that writes a file, and confirm that your harness stops instead of saving half a file. In production, count the stop reasons; OpenTelemetry has a standard field for them, `gen_ai.response.finish_reasons`. A rise in cut-off replies usually means that `max_tokens` is too small for the amount of thinking.
+
+- Yao et al., [*ReAct: Synergizing Reasoning and Acting in Language Models*](https://arxiv.org/abs/2210.03629).
+- Wang et al., [*Executable Code Actions Elicit Better LLM Agents*](https://arxiv.org/abs/2402.01030) — CodeAct.
+- [Anthropic: thinking](https://platform.claude.com/docs/en/build-with-claude/thinking) and [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking); [OpenAI: reasoning](https://developers.openai.com/api/docs/guides/reasoning).
+- [Anthropic: advanced tool use](https://www.anthropic.com/engineering/advanced-tool-use) — calling tools from code.
+
+---
+
+## Precise definitions
+
+A compact reference for the terms used above, with the more technical wording you will meet in papers and interviews.
+
+| Term | Meaning |
+|---|---|
+| **Token** | One entry of the model's vocabulary; the unit of billing and generation |
+| **Embedding** | The learned vector a token starts with |
+| **Attention** | For each token, a weighted mix of earlier tokens' values, weighted by how well its query matches their keys |
+| **Logit** | The raw score for a possible next token, before softmax |
+| **Prefill** | Processing the whole prompt in parallel; limited by calculation speed |
+| **Decode** | Producing one token per pass; for a single user, limited by memory speed |
+| **Arithmetic intensity** | Operations done per byte fetched; about 295 per byte keeps an H100 busy with 16-bit numbers |
+| **KV cache** | Stored keys and values of earlier tokens, for every layer |
+| **Prompt (prefix) caching** | Reusing a KV cache across requests that begin with the same tokens |
+| **PagedAttention** | vLLM's storage of the KV cache in fixed-size blocks, like virtual-memory pages |
+| **RadixAttention** | SGLang's tree of shared token prefixes |
+| **Constrained decoding** | Setting the logits of format-breaking tokens to minus infinity |
+| **Stop reason** | Why generation ended: finished, wants a tool, cut off, or refused |
+| **Interleaved thinking** | Reasoning written between tool results within one turn |
 
 ---
 
 ## 🧩 Design patterns in play
 
-| Agentic Mechanism | Classic Systems / GoF Pattern | Honesty Badge & Why It Qualifies |
-|---|---|---|
-| **PagedAttention (`vLLM`)** | **OS Virtual Memory & Page Tables** ✅ | Maps contiguous logical sequence offsets onto non-contiguous fixed-size physical HBM frames, eliminating external fragmentation identically to `x86_64` MMU page tables. |
-| **RadixAttention / Prefix Cache** | **Flyweight + Copy-on-Write Trie** ✅ | Immutable prefix KV blocks are shared read-only across concurrent sessions; diverging suffixes allocate fresh child blocks without copying shared ancestors. |
-| **CFG Constrained Decoding** | **Compiler Lexer/PDA + Interceptor** ✅ | Intercepts the raw logit vector before sampling and intersects token transitions with a precompiled pushdown automaton bitmask. |
-| **`tool_use` / `tool_result` Envelope** | **Command + Asynchronous RPC Correlation** ✅ | Reifies an action request into a serializable value carrying a correlation ID (`tool_use_id`), decoupling intent selection (LLM) from side-effect execution (Harness). |
-| **Sandboxed `CodeAct`** | **Remote Code Evaluation / Mobile Code** 🟡 | Instead of shipping 50 RPC results to the client (context window), ships a compact imperative program to execute adjacent to the data inside an isolated runtime. |
+If you know classic software patterns, these links may help the ideas stick.
 
-```mermaid
-flowchart LR
-    CMD["LLM Emits Command<br/>tool_use(id, name, input)"] --> GUARD["Interceptor Guard<br/>stop_reason + Schema + RBAC"]
-    GUARD --> EXEC["Invoker Pool<br/>Async / Sandbox Execution"]
-    EXEC --> CORR["Correlation Barrier<br/>Match All tool_use_ids"]
-    CORR --> KV["Append to Radix Prefix<br/>Reuse Blocks 0..K"]
-```
+- **PagedAttention is virtual memory.** ✅ A table maps a continuous sequence to scattered fixed-size blocks.
+- **A shared prefix is copy-on-write data.** ✅ Many conversations share the same read-only beginning, and each adds its own ending.
+- **Constrained decoding is an interceptor.** ✅ It sits between the model's scores and the choice, and filters.
+- **A tool call is a Command with a correlation ID.** ✅ The model describes an action as data; your code decides whether and how to run it, then matches the reply by ID.
+- **Code as action moves the program to the data.** 🟡 Like a database stored procedure, it sends a small program to where the data is instead of bringing all the data back.
 
 ---
 
 ## 🎤 Senior-level & FDE interview questions
 
-1. **Why is LLM prefill compute-bound while autoregressive decode is memory-bandwidth-bound, and how does that dictate agent architecture?**
-   During prefill, `N` prompt tokens multiply each weight matrix `W` simultaneously (`GEMM`), amortizing every byte fetched from HBM across `N` tokens (`Arithmetic Intensity ≈ N > 295 FLOPs/byte` on H100). During single-request decode, only `1` token enters per step (`GEMV`), forcing the GPU to stream every model weight plus the entire historical KV cache from HBM to emit *one* token (`Intensity ≈ 1 FLOP/byte`). Consequently, **verbose output tokens cost 3–5× more wall-clock latency and money than cached input tokens**—design tools so the model emits compact structured edits/queries rather than regenerating entire 500-line files.
+Try to answer aloud before opening each one.
 
-2. **🔍 Diagnose: Your 15-turn customer-support agent averages 35K input tokens per turn, yet Anthropic `cache_read_input_tokens` is `0` on every turn despite `cache_control` breakpoints.**
-   Three suspects account for almost every 0%-hit incident: (a) a per-turn volatile string (millisecond timestamp, `request_id`, or fluctuating user-presence metadata) injected *above* the `cache_control` breakpoint in the system prompt; (b) non-deterministic tool list or JSON key serialization order; or (c) prompt prefix length below the model's minimum cacheable threshold (`1,024`–`4,096` tokens depending on model tier). Diff the raw wire JSON of Turn 1 and Turn 2 byte-for-byte from index `0`—the first differing byte offset immediately pinpoints the cache buster.
+1. **Why is reading a prompt fast per token and writing an answer slow, and how should that shape an agent?**
 
-3. **Calculate the KV cache HBM footprint of a 70B-parameter GQA model (`80` layers, `8` KV heads, `128` head dim, FP16) for a 64K-token agent session, and explain how FP8 KV quantization helps.**
-   Per token: `2 (K, V) × 80 × 8 × 128 × 2 bytes = 327,680 bytes (320 KB)`. Across `65,536` tokens: `65,536 × 320 KB = 20.0 GiB` of HBM for **one** session! Quantizing KV cache entries from FP16 (`2` bytes) to FP8 (`1` byte) halves footprint to `10.0 GiB` and halves KV HBM read traffic during long-context decode with negligible perplexity loss when per-head scaling factors are calibrated.
+   <details><summary>Answer</summary>
 
-4. **Why can `strict: true` structured outputs *increase* factual hallucination on extraction tasks if the schema is poorly designed?**
-   Constrained decoding masks syntactically invalid tokens (`logits[invalid] = -∞`) and renormalizes the remaining probability mass via `softmax`. If a document contains *no* contract expiration date, an unconstrained model puts high probability on saying `"Not mentioned"`. If the schema requires `expiration_date: string` (`format: date`) with no `null` union, `"Not mentioned"` and `null` are masked to `-∞`, forcing the tiny residual probability over valid `YYYY-MM-DD` strings to renormalize to `1.0`—guaranteeing a fabricated date. Always make uncertain fields nullable (`["string", "null"]`) and place `evidence_quote` before derived fields.
+   Prompt tokens are processed together, so each weight fetched from memory is used thousands of times, and the GPU is limited by calculation. While writing, one token at a time passes through, so all the weights are fetched for a single token, and memory speed is the limit. Output is therefore slower and priced higher (five times input on many December 2026 models). Design tools so that the model writes little: a small edit instead of a whole file, a query instead of a table.
 
-5. **Why does putting `decision: bool` before `analysis: str` in a Pydantic / JSON Schema degrade accuracy even with the same model and prompt?**
-   Transformers are strictly causal: when sampling the token for `decision` at byte offset 18, attention can only read the prompt, not future output tokens! Once `"false"` is sampled, `analysis` is conditioned on `decision == false` and rationalizes that commitment. Placing `analysis: str` *first* lets the model allocate `K` decode steps of serial compute before sampling `decision`.
+   </details>
 
-6. **🔍 Diagnose: Occasionally on large code-refactoring tasks, your agent crashes with `json.decoder.JSONDecodeError: Unterminated string starting at...` inside a native `tool_use` call.**
-   The turn hit `max_tokens` (`stop_reason == "max_tokens"` / `finish_reason == "length"`) while serializing a multi-kilobyte `new_str` argument inside `tool_use` (often exacerbated because `thinking` tokens consumed 80% of `max_tokens` first). Fix: check `stop_reason` *before* reading `tool_use` blocks; raise `max_tokens` headroom above `thinking_budget`; and design line-range surgical `edit` tools instead of whole-file `write_file` tools.
+2. **🔍 Diagnose: a 15-call support agent averages 35,000 input tokens per call. Caching is on, but `cache_read_input_tokens` is always 0.**
 
-7. **What goes wrong if you strip `thinking` blocks from assistant messages when looping through `tool_use` / `tool_result` turns?**
-   In interleaved-thinking architectures (**Claude 4+** via `interleaved-thinking-2025-05-14` and OpenAI o-series/GPT-5 reasoning items), the model stores intermediate subgoal eliminations and hypotheses across tool calls inside those blocks, verified by cryptographic signatures (`signature` field). Removing or editing them mid-tool-loop either triggers a `400` signature validation error or forces the model to re-derive its plan from raw tool outputs on every step. (Across completed user turns, retention `🟠 Depends` on model version: earlier Claude 4 models strip prior-turn thinking automatically, while Claude Opus 4.5+ retains prior-turn thinking blocks by default for prefix cache continuity.)
+   <details><summary>Answer</summary>
 
-8. **When would you choose sandboxed `CodeAct` (programmatic tool execution) over native JSON `tool_use`?**
-   Whenever the branching factor or loop count depends on runtime data volume—for example, paginating 20 API pages, cross-joining two CSV/SQL tables, computing exact aggregations, or filtering 500 log lines down to 3 anomalies. JSON `tool_use` pays `N` serial LLM round-trips and bloats KV RAM with intermediate payloads; `CodeAct` executes the loop in milliseconds inside an isolated sandbox and returns only the distilled result to the context window.
+   Something before the cache point changes on every call, or nothing is being saved. Compare the raw JSON of calls 1 and 2 from the first byte; the first difference is the culprit. Usual suspects: a timestamp or request ID in the system prompt, tools in a varying order, unstable JSON key order, a changed thinking or effort setting, or a cache point placed *on* the block that changes. Also check that calls are less than the cache lifetime apart. At 35,000 tokens the minimum length is not the problem, though it would be for a very short prompt.
 
-9. **Why is dynamic per-request `enum` generation inside `strict: true` JSON Schemas an anti-pattern at high QPS?**
-   Inference engines cache compiled CFG/FSM bitmask tables by canonical schema hash. Injecting per-tenant IDs (`enum: ["doc_1", ..., "doc_850"]`) creates a unique schema on every request, causing 0% grammar-cache hits, spiking CPU grammar-compilation latency (`hundreds of ms`), and thrashing the engine's compiled-grammar LRU cache. Keep the schema static (`doc_id: string`) and validate membership in Python/TypeScript, returning `tool_result(is_error=True)` on rare misses.
+   </details>
+
+3. **Work out the KV cache for a 64K-token session on a model with 80 layers, 8 KV heads, head size 128 and 16-bit numbers. What does storing it in 8 bits change?**
+
+   <details><summary>Answer</summary>
+
+   Per token: 2 × 80 × 8 × 128 × 2 bytes = 327,680 bytes = 320 KiB. For 65,536 tokens: 65,536 × 320 KiB = 20 GiB, for one session. Eight-bit storage halves it to 10 GiB and halves the cache traffic during decode. Measure quality on your own tasks before relying on it.
+
+   </details>
+
+4. **How can a strict schema *increase* invented facts?**
+
+   <details><summary>Answer</summary>
+
+   Constrained decoding removes tokens that do not fit and spreads the probability over the rest. If a contract has no expiry date and the schema requires one, every honest answer is removed and some date becomes certain. Allow `null` or an explicit "not found" value, ask for a supporting quote before the value, and check in code that the quote occurs in the document.
+
+   </details>
+
+5. **Why does `decision` before `analysis` in a schema lower accuracy?**
+
+   <details><summary>Answer</summary>
+
+   The model writes left to right and each token can see only what came before. When it writes `decision`, the analysis does not exist yet. Afterwards the analysis is written to agree with it. Reversing the order gives the model room to work first. A model with a separate thinking phase is affected less.
+
+   </details>
+
+6. **🔍 Diagnose: on large refactoring tasks the agent sometimes crashes with `JSONDecodeError: Unterminated string`.**
+
+   <details><summary>Answer</summary>
+
+   The reply hit `max_tokens` in the middle of a long argument, often because thinking used most of the allowance. Check the stop reason before parsing. Raise the limit. Best of all, change the tool so that it takes a small replacement instead of a whole file.
+
+   </details>
+
+7. **What goes wrong if you remove thinking blocks between tool calls?**
+
+   <details><summary>Answer</summary>
+
+   The model loses its working notes and must rebuild its plan from raw results, which lowers quality on long tasks. Depending on the provider and model, the request may also be rejected. Send the assistant's message back exactly as you received it. On recent Claude models, also leave the system prompt, tools and earlier messages alone, because the blocks are tied to them.
+
+   </details>
+
+8. **When would you let the model write code instead of calling tools one by one?**
+
+   <details><summary>Answer</summary>
+
+   When the number of operations depends on the data and the model needs only the result: paging through an API, joining two tables, filtering 500 log lines to 3. It saves round trips and keeps intermediate data out of the context. You need a sandbox, limited network access and permission checks inside the functions the code can reach.
+
+   </details>
+
+9. **Why is it a mistake to put each tenant's document IDs into the schema as an `enum`?**
+
+   <details><summary>Answer</summary>
+
+   The provider compiles and caches each distinct schema. A different list per tenant means a new compilation each time and little reuse. If the schema is part of a tool definition, it also changes the start of the prompt and breaks prompt caching. Accept a plain string, validate it in your code, and return a helpful error result when it is wrong.
+
+   </details>
 
 ---
 
 ## ✅ Best practices checklist
 
-- [ ] **Hard rule:** Keep `Canonical Sorted Tool Definitions -> Static System Prompt` (`Tools → System → Messages` on Anthropic) 100% static and byte-identical across every turn of a session; pass dynamic timestamps, user metadata, or retrieved snippets in late `user` / `tool_result` blocks.
-- [ ] **Hard rule:** Sort all tool definitions and JSON schema keys deterministically (`sort_keys=True`) so Python/Node hash-seed randomization across workers never busts prefix KV caches.
-- [ ] **Hard rule:** Check `stop_reason` / `finish_reason` **before** dispatching any `tool_use` block; treat `max_tokens` / `length` as a truncated-payload fault, never an executable action.
-- [ ] **Hard rule:** Replay `assistant` turns containing `thinking` + `signature` (or encrypted reasoning items) + `tool_use` blocks **unmodified** when submitting `tool_result` frames.
-- [ ] **Hard rule:** Coalesce all results from a parallel `tool_use` turn into a **single** matching barrier response supplying every `tool_use_id`—even if one tool failed (`is_error: true`).
-- [ ] **Hard rule:** Never execute `CodeAct` LLM-generated scripts inside the host orchestrator process; enforce container/microVM/Wasm isolation with strict network egress controls.
-- [ ] **Hard rule:** Treat `strict: true` / constrained decoding as a **syntax parser guarantee**, never a security, authorization, or factual-accuracy boundary.
-- [ ] **Hard rule:** Size `max_tokens` generously above `thinking_budget_tokens + max_tool_argument_tokens` so extended reasoning never starves tool serialization.
-- [ ] **Judgement call:** Order structured-output fields chronologically (`evidence_quotes` -> `reasoning_steps` -> `final_verdict`), especially when running non-thinking fast models (`Haiku` / `mini` / `flash`).
-- [ ] **Judgement call:** Add explicit `null` unions or `"INSUFFICIENT_EVIDENCE"` enum variants on every extraction field that could legitimately be absent in source documents.
-- [ ] **Judgement call:** Avoid injecting per-request dynamic `enum` arrays into `strict: true` schemas; keep schemas static to hit compiled-grammar caches and validate dynamic IDs in tool handlers.
-- [ ] **Judgement call:** Disable parallel tool execution (or serialize on per-resource mutexes) for non-commutative mutating tools (`git commit`, overlapping file `edit`s, database migrations).
-- [ ] **Judgement call:** Prefer raw text / unified-diff patch formats over deeply escaped JSON string fields when generating multi-hundred-line source code edits.
-- [ ] **Judgement call:** Monitor `cached_tokens / input_tokens` and `stop_reason` distributions in OpenTelemetry per agent route—regressions in either metric catch prompt/budget bugs long before user complaints.
+- [ ] **Hard rule:** Keep tools and system text identical during a conversation. Put dates, user details and search results in later messages.
+- [ ] **Hard rule:** Serialise tools and JSON keys in a fixed order.
+- [ ] **Hard rule:** Check the stop reason before reading tool calls. Treat a cut-off reply as a failure, never as an instruction.
+- [ ] **Hard rule:** Return the assistant's message unchanged, including thinking blocks and signatures.
+- [ ] **Hard rule:** Answer every tool call in a message together, including the ones that failed.
+- [ ] **Hard rule:** Never run model-written code inside your own process.
+- [ ] **Hard rule:** Treat a schema as a guarantee of shape only, never of truth or permission.
+- [ ] **Hard rule:** Set `max_tokens` high enough for thinking *and* the longest argument you expect.
+- [ ] **Judgement call:** Order fields as evidence, reasoning, conclusion.
+- [ ] **Judgement call:** Give every field that might be missing a legal "unknown" value.
+- [ ] **Judgement call:** Keep schemas fixed and check changing lists in your own code.
+- [ ] **Judgement call:** Run tools that change things one after another.
+- [ ] **Judgement call:** Use a text patch or a replace tool for code, not whole files inside JSON.
+- [ ] **Judgement call:** Chart cache hit rate and stop reasons per feature; both show problems before users do.
+
+You can now explain what happens between a question and a tool call, estimate what a run costs, and recognise the common faults on the wire. The next question is one level up: should the model be choosing the steps at all?
 
 ---
 
