@@ -643,6 +643,7 @@ Three traps are worth knowing. Rights on *all* tables in a schema (`GRANT … ON
 ### 4 · Production Trade-Off Ledger
 
 - **What you give up:** questions outside the eighteen views get "I can't answer that yet". Log them. The most frequent ones become the next views.
+- **Totals can still be multiplied.** Each view is safe by itself. If a query *joins* two of them, for example revenue by month with unpaid invoices by customer, rows repeat again and the sum is wrong, and this checker lets it through. Refuse joins between views unless you have tested that pair, or build another view.
 - **Show your work.** Every answer carries the definition, the period, the region and the query. A manager who sees "excludes credit notes" can object.
 - **How to test:** fifty real questions with numbers that accounting has confirmed. Compare the *result*, not the query text, and include questions the system must refuse.
 
@@ -817,7 +818,7 @@ This example belongs to case study 3, so its numbers are invented. Replace every
 ## Situation
 Support receives about 18,000 billing messages a month. Leadership wants simple duplicate-charge
 refunds handled automatically. Constraints:
-1. Refunds cannot be undone. Above $25, or after an earlier refund within 90 days, a person must approve.
+1. Refunds cannot be undone. Above $25, more than 30 days after the purchase, or after an earlier refund within 90 days, a person must approve.
    Above $250, a specialist decides.
 2. Messages come from strangers and can contain instructions aimed at our agent.
 3. Auditors must see which rule allowed each refund.
@@ -906,9 +907,11 @@ curl -sS http://127.0.0.1:8080/internal/agent/status | jq '{mode, approvals_froz
 
 `jq` is a small tool that picks fields from JSON. Add `--fail` to `curl` in your own version, so that an error page is not mistaken for success.
 
-`changes_last_60s` must fall to 0 within the time you measured in practice, for example one minute. If it does not, set the mode to `off`. If changes still arrive, stop the workers, for example with `kubectl scale deployment/agent-worker --replicas=0`, and send new cases to people. As a last resort, withdraw the agent's access rights in the system it is changing. That always works.
+`changes_last_60s` must fall to 0 within the time you measured in practice, for example one minute. If it does not, set the mode to `off`. If changes still arrive, stop the workers, for example with `kubectl scale deployment/agent-worker --replicas=0`, and send new cases to people. As a last resort, withdraw the agent's access rights in the system it is changing. This works even if the agent's own switches do not. Check it as well: a token already issued may stay valid until it expires, so revoke open sessions and tokens too.
 
 **If the problem is cost and not wrong changes**, shadow mode does not help, because the agent goes on calling the model. Stop taking in new cases, let the workers finish or stop them, and send cases to people. Then check that model calls and spending per minute fall. If they do not, disable the agent's key at the model provider.
+
+**If data may be leaking**, shadow mode is not enough either: the agent still reads private data and still answers, and an answer can carry data out (chapter 10). Set the mode to `off`, stop new runs and the workers, and replace the keys it could read. Keep the logs and traces.
 
 **4. List what was affected.** Read only; change nothing yet.
 
@@ -923,7 +926,7 @@ ORDER  BY created_at;
 
 Do not filter for successful results. An action whose reply was lost may well have happened. For every row without a clear result, ask the other system, using the idempotency key.
 
-**5. Tell people.** Who is affected, what has stopped, when the next message comes. Send it even if you know little.
+**5. Tell people.** Who is affected, what has stopped, when the next message comes. Send it even if you know little. If personal data may be involved, call the privacy or legal contact now, because reporting deadlines can be as short as 6 hours (chapter 10).
 
 ### 3 · Rollback, Re-Enable & Post-Mortem Rules
 
