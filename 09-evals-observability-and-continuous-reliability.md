@@ -175,7 +175,7 @@ Now read it like a professional.
 
 **The average says ship; the cases say stop.** Version B scores 95.0% against 93.6%. It is much better at PDF timeouts and has learned to re-queue invoices that must not be re-queued. An average hides that. Always look case by case.
 
-**Some cases are not negotiable.** `critical` marks situations in which a single failure is unacceptable. For these the gate allows none, whatever the average.
+**Some cases are not negotiable.** `critical` marks situations in which a single failure is unacceptable. For these the gate allows none, whatever the average. A clean result still does not prove safety. An agent that truly fails 5% of the time gets through twenty trials without a failure in 36% of such tests (0.95²⁰ = 0.36). To have a 95% chance of seeing at least one such failure you need 59 trials. So give critical cases more trials than the others, and put the most serious rules in the tool as well, where they do not depend on chance.
 
 **The transcript shows the cause in six lines.** The agent read `TAX_ID_MISMATCH` and re-queued anyway. You do not have to guess. A good next step is a rule in the tool itself that refuses to re-queue this error, which protects you from every future wording.
 
@@ -187,9 +187,9 @@ Now read it like a professional.
 
 **The block needs a reason, not only a drop.** For the other cases the gate uses *Fisher's exact test*. It asks: if both versions were equally good, how often would B do this much worse by luck alone? Only if that is rare does the drop count. The limit is divided by the number of cases, because someone who looks at seven cases at a 5% limit each will see a false alarm too often. The test assumes separate trials for A and B, hence the two seeds.
 
-The columns headed `pass^3` answer the question *if a customer has this problem three times, how likely is it that all three go well?* For the tax case it is 0.32. The second main section explains the calculation.
+The columns headed `pass^3` answer the question *if a customer has this problem three times, how likely is it that all three go well?* For the tax case it is 0.32. A value of 1.00 means only that no failure was seen in these twenty trials. The second main section explains the calculation.
 
-Try it: set `n = 3` and run it with a few different values of `seed`. Sometimes the regression is not caught at all. That is the price of too few trials.
+Try it: set `n = 3` and run it with a few different values of `seed`. Sometimes the regression is not caught at all. That is the price of too few trials: version B handles the tax case correctly 65% of the time, so all three trials go well in 0.65³ = 27% of runs.
 
 ---
 
@@ -534,7 +534,7 @@ By hand: (0.78 + 0.85 − 1) ÷ (0.90 + 0.85 − 1) = 0.63 ÷ 0.75 = **0.84**. T
 
 The judge was too strict here, because it wrongly fails one good answer in ten and most answers are good. In a weak system the same judge errs the other way, as the last line shows: 20% looks like 30%. The direction of the error depends on the quality of what is being judged. That is why an uncorrected judge is dangerous for comparing a bad version with a good one.
 
-Look at the interval as well: 73% to 97%. It is wide because the judge's own rates were measured on only 60 good and 40 bad examples. Labelling more examples narrows it more than running more trials does. If the judge is so weak that the calculation becomes unstable, the program refuses to give an interval instead of hiding the bad draws.
+Look at the interval as well: 73% to 97%. It is wide because the judge's own rates were measured on only 60 good and 40 bad examples. Labelling more examples narrows it more than running more trials does. Twice as many labels give about 74% to 94%. Twenty times as many new answers, 4,000 in place of 200, still leave about 76% to 95%, because the judge's own error rates stay as uncertain as before. If the judge is so weak that the calculation becomes unstable, the program refuses to give an interval instead of hiding the bad draws.
 
 Answers marked "cannot tell" are neither pass nor fail. Leave them out of this calculation, report their share beside it, and let people decide them. If that share is large, the corrected rate describes only the easy answers.
 
@@ -761,7 +761,7 @@ invoke_agent invoice-agent | trace=085f3ea5, app.steps=2, app.outcome=answered
 - In the second request a tool failed with `KeyError`, and the run still ended normally with `end_turn`. A system that only counts failed requests would show nothing. Here the error is visible, and so is the fact that the agent dealt with it.
 - The error's *type* is recorded and its message is not, since messages often contain customer data.
 
-In production, replace the in-memory exporter with an OTLP exporter, which sends spans to a collector. OTLP is OpenTelemetry's own transport format.
+In production, replace the in-memory exporter with an OTLP exporter, which sends spans to a collector. OTLP is OpenTelemetry's own transport format. Replace `SimpleSpanProcessor` as well, because it exports each span while the agent waits. `BatchSpanProcessor` collects spans and sends them in the background; call `provider.shutdown()` before the program ends, or the last ones may be lost.
 
 ### 8 · ⚠️ Caveats & production gotchas
 
