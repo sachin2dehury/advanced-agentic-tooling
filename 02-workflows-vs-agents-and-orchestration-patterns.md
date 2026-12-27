@@ -308,7 +308,7 @@ In a real loop, the refusals in steps 2 and 3 go back to the model as messages. 
 
 ### 8 · ⚠️ Caveats & production gotchas
 
-- **Some repeats are legitimate.** Asking "is the build finished?" every minute uses identical arguments. Mark such tools as pollable, and set a minimum wait between calls.
+- **Some repeats are legitimate.** Asking "is the build finished?" every minute uses identical arguments. Mark such tools as pollable, and set a minimum wait between calls. The same goes for running the tests again after an edit, or reading an invoice again after changing it: the arguments are the same but the world is not. Clear the list of seen calls whenever a tool changes something.
 - **Stopping abruptly wastes the work.** One step before the limit, tell the model: *"This is your last step. Report what you found and what is still open."*
 - **Limit the clock as well.** Steps and money do not catch a tool that hangs. Give every tool a timeout and the whole run a deadline.
 - **A budget needs an owner.** Decide who is told when a run stops early. A silent partial result is worse than a visible failure.
@@ -880,7 +880,7 @@ queued INV-9042 once, using key fix-INV-9042-requeue
 {'diagnose': 1, 'requeue': 2}
 ```
 
-`max_cached_workflows=0` forces Temporal to rebuild the Workflow from history at every step, so the function really is replayed. Even so, `diagnose`, our imagined paid model call, ran once. `requeue` ran twice, because the first reply was lost. Think about what that means: the first attempt *may have worked*. That is why it sends the same key both times, so the receiving system can recognise the repeat.
+`max_cached_workflows=0` forces Temporal to rebuild the Workflow from history at every step, so the function really is replayed. Even so, `diagnose`, our imagined paid model call, ran once. `requeue` ran twice, because the first reply was lost. Think about what that means: the first attempt *may have worked*. That is why it sends the same key both times, so the receiving system can recognise the repeat. The key comes from the workflow ID, so give each *job* its own ID. If `fix-INV-9042` were used again when the invoice fails next month, that new and legitimate request would look like a repeat and be ignored.
 
 ### 8 · ⚠️ Caveats & production gotchas
 
@@ -888,7 +888,7 @@ queued INV-9042 once, using key fix-INV-9042-requeue
 - **LangGraph saves between nodes, not inside them.** If one node makes four model calls and crashes after the third, all four run again. Use smaller nodes, or wrap each call in LangGraph's `@task` so that its result is saved. Across a round it does better: if one parallel node pauses or fails, the finished results of its siblings are kept as *pending writes* and those nodes are not run again.
 - **Keep state plain.** Checkpoints are serialised, so open sockets, database connections and functions do not belong in state. Pass them in when the graph runs.
 - **Long Activities should send heartbeats.** A heartbeat tells Temporal that the worker is alive. With a `heartbeat_timeout` of, say, 30 seconds, a dead worker is noticed after 30 seconds and not after the full time allowed for the Activity. It can also carry progress for the next attempt.
-- **Temporal retries failed Activities automatically.** That is useful for reads and dangerous for payments without a unique key. Temporal promises that an Activity runs *at least* once, not exactly once.
+- **Temporal retries failed Activities automatically**, with no limit on attempts unless you set one, as `maximum_attempts=3` does above. That is useful for reads and dangerous for payments without a unique key. Temporal promises that an Activity runs *at least* once, not exactly once.
 - **Temporal's history has limits.** A single argument or result may be up to 2 MB, and a Workflow's history up to 51,200 events or 50 MB. Store large documents elsewhere and pass a reference. This is the *claim check* pattern, named after the ticket you get for a coat. For very long jobs, `continue_as_new` starts a fresh history.
 - **Changing a Workflow while old ones are running can break them.** If you add an Activity before step 2, a job that is replaying finds a history that no longer matches, and fails. Use Temporal's `workflow.patched()` to keep old jobs on the old path.
 

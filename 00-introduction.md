@@ -306,7 +306,7 @@ When you review a design, name the force before the product. "Support emails are
 Your toy agent and a production one have the same shape. Here is the same request in a larger system, to show where each chapter fits. Read it once now for orientation; several terms are only taught later. The numbers are invented to give a sense of scale.
 
 1. **Build the request.** The harness sends the instructions, the tool descriptions and the conversation. The first 14,200 tokens are identical to the previous request, so the provider reuses its earlier work. Only the 48-token question is new. *(Chapters 01, 03, 04)*
-2. **The model chooses.** It asks for two things at once: the invoice's billing events and a search of the operations manual. The provider can force these requests to match a declared format, so the arguments always parse. *(01)*
+2. **The model chooses.** It asks for two things at once: the invoice's billing events and a search of the operations manual. The provider can force these requests to match a declared format, so arguments that arrive complete will parse. *(01)*
 3. **The tools run with the caller's permissions.** The billing lookup goes through an MCP server using the engineer's own login. The search returns only pages that engineer may read, filtered inside the search engine. *(04, 05, 10)*
 4. **A large result is kept out of the way.** The billing tool returns 62 KB of logs. The harness saves them to a file and gives the model a 600-token preview with the file name. *(03, 06)*
 5. **A change is proposed, not performed.** The model asks to re-queue the invoice. The harness saves its progress, sends an approval request to a chat channel, and can shut down while it waits. *(02, 10)*

@@ -813,7 +813,7 @@ Now delete `"null}": "S4_ACCEPT"` from the state `S3_CVE_VAL` and run it again. 
 - **Providers accept different subsets of JSON Schema.** As of December 2026, OpenAI enforces number ranges, array lengths and text patterns. Anthropic rejects number ranges and recursive schemas, supports `minItems` only for 0 and 1, and accepts `minLength` and `maxLength` *without enforcing them*. Check important limits yourself whichever provider you use.
 - **Stacked constraints get expensive.** Combining two rules on the same text can need up to one state for every *pair* of their states, so sizes multiply. A long pattern plus a length limit can compile slowly or be refused. Keep the schema to structure, and check business rules such as `start_date < end_date` in code.
 - **Optional fields work differently.** OpenAI's strict mode wants every property listed as required and expresses "optional" as "may be null".
-- **A guarantee has exceptions.** A refusal, or a reply cut off at `max_tokens`, does not match the schema. Look at the stop reason first.
+- **A guarantee has exceptions.** A refusal, or a reply cut off at `max_tokens`, need not match the schema. Anthropic also documents a rare stop reason, `schema_enforcement_failed`, for output that broke the schema: discard that reply and do not run its tool calls. Look at the stop reason first.
 - **Strict formats can hurt reasoning.** If the very first token must be `{`, a model without a separate thinking phase has nowhere to work the problem out. Tam et al. measured lower reasoning scores under strict formats. Use a thinking model, or make the first field a place to reason.
 
 ### 9 · 🧠 Misconceptions
@@ -1061,7 +1061,7 @@ The failure of `ORD-404` did not affect `ORD-100`, and the model could mention i
 
 - **Parallel calls that change things can collide.** Two edits to the same file, or "create branch" and "commit to that branch", need an order. Run changing tools one after another, or turn parallel calls off for them.
 - **Do not act on half-received arguments.** When you stream a reply, arguments arrive in fragments such as `{"query": "SEL`. In Anthropic's stream these are `input_json_delta` events. Collect them until `content_block_stop`, then check the stop reason in the `message_delta` event before running anything.
-- **Handle every stop reason, not just three.** You may also see `stop_sequence` (a stop text you configured), a refusal (`refusal`, or `content_filter` elsewhere), or `model_context_window_exceeded`. Give unknown values a safe default: stop and report.
+- **Handle every stop reason, not just three.** You may also see `stop_sequence` (a stop text you configured), a refusal (`refusal`, or `content_filter` elsewhere), or `model_context_window_exceeded`, which means the reply was cut off. If you use tools that Anthropic runs for you, such as web search, you may see `pause_turn`: the turn is not finished, so send the assistant's message back unchanged to let it continue, and count that as a step. Give unknown values a safe default: stop and report.
 - **Never run model-written code in your own process.** Filtering "dangerous" Python with a blocklist does not work, because the language offers too many ways around it. Use the sandboxes from chapter 06.
 
 ### 9 · 🧠 Misconceptions
