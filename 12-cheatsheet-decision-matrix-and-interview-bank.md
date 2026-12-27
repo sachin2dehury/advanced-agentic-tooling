@@ -139,7 +139,7 @@ In every row: real secrets stay outside, and traffic leaves through a proxy. [06
 | Support by sources, tone | Judge with pass or fail, measured against people | A 1-to-5 scale |
 | Work where a test picks the winner | `pass@k` | |
 | Anything a customer relies on | `pass^k`, per case | An average, or `pass@k` |
-| Forbidden actions | Critical cases with no failures allowed | A percentage |
+| Forbidden actions | Critical cases with many trials and no failures allowed, plus a rule in the tool | A percentage |
 | Readiness for real work | Shadow mode against people | The test set alone |
 
 [09](09-evals-observability-and-continuous-reliability.md), [11](11-fde-playbook-and-production-case-studies.md)
@@ -241,6 +241,7 @@ Prices and versions are from 27 December 2026 and will change. Formulas will not
 | 0.95^(1/3) ≈ 98.3% | What one attempt must reach for a `pass^3` of 95%, if attempts are independent | [09](09-evals-observability-and-continuous-reliability.md) |
 | 79% to 96% | 95% interval for 45 of 50 passed | [09](09-evals-observability-and-continuous-reliability.md) |
 | 3 ÷ *n* | Upper limit for the failure rate after *n* tries without a failure (95%) | [11](11-fde-playbook-and-production-case-studies.md) |
+| 59 trials | Needed for a 95% chance of seeing at least one failure that truly happens 5% of the time | [09](09-evals-observability-and-continuous-reliability.md) |
 | 2 rounds | Stripe's limit for full CI runs per minion | [11](11-fde-playbook-and-production-case-studies.md) |
 | `169.254.169.254`, `fd00:ec2::254`, `100.100.100.200` | Metadata addresses of cloud machines, which an agent must never reach: common IPv4, [AWS over IPv6](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html), Alibaba Cloud | [10](10-security-guardrails-and-enterprise-governance.md) |
 
@@ -289,7 +290,7 @@ npx @modelcontextprotocol/inspector --cli python invoice_server.py --method tool
 psql "$READONLY_URL" -c "EXPLAIN (FORMAT JSON) SELECT SUM(net_usd) FROM sem_monthly_net_revenue WHERE fiscal_year = 2026"
 
 # Are all test cases complete? -s reads the whole file, so every line is checked.
-jq -es 'all(has("id") and has("input") and has("expected"))' golden_50.jsonl
+jq -es 'length > 0 and all(has("id") and has("input") and has("expected"))' golden_50.jsonl
 
 # Which runs took many steps? One JSON span per line.
 jq -r 'select(.attributes["app.steps"] >= 6) | .trace_id' spans.jsonl
@@ -624,7 +625,7 @@ These go across chapters. A strong answer has four parts: the underlying fact, t
 
     *Minutes 0 to 2: stop the damage.* Say who leads. Save the current state. Switch to shadow *and* freeze waiting approvals, so that nobody approves a wrong proposal. Every minute of thinking costs 40 records.
 
-    *Minutes 2 to 4: check that it stopped.* The number of changes in the last 60 seconds must fall to zero. If not: off, then stop the workers, then withdraw the agent's rights in that system. Make sure that new cases reach people.
+    *Minutes 2 to 4: check that it stopped.* The number of changes in the last 60 seconds must fall to zero. If not: off, then stop the workers, then withdraw the agent's rights in that system and revoke its open tokens. Make sure that new cases reach people.
 
     *Minutes 4 to 7: find the extent.* From the audit log, by agent version and time: every record, its earlier state, the key, and the result. Include attempts *without* a clear result, because they may have happened; ask the other system by key.
 
