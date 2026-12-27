@@ -330,6 +330,7 @@ Raw chars: 1687 -> Masked chars: 433
 
 - **Do not shorten what the model asked to read.** If it requests lines 200 to 300 of a file in order to edit them, a preview makes it ask again, forever.
 - **Give each session its own folder.** Otherwise one user's saved results can turn up in another's search. Delete them when the session ends.
+- **Give each saved result its own file name.** Stage 3 names the file after the tool, which is enough for one call. If the agent reads a second invoice's log, it overwrites the first, and the earlier preview then points to the wrong log. Add the call's ID to the name, as the program in this section does.
 - **Check paths.** A tool that opens saved files must refuse `../../secrets`. `search_file` in stage 3 does this.
 - **Shorter is not safer.** A preview can still contain a malicious instruction (chapter 10).
 
@@ -394,7 +395,7 @@ Compaction rewrites the conversation, so the next call pays for new cache writes
 
 Why not wait until 98%? Accuracy has already suffered by then, and the summary itself needs room to be written. Note too that the limit you choose can be well below the model's maximum. With a million-token window you might still compact at 150,000, because of cost.
 
-**What must survive:** the original goal in the user's own words; facts that were verified; files changed; *what was tried and failed*; and what to do next. The failures are the part people forget and the part that prevents going in circles.
+**What must survive:** the original goal in the user's own words; anything the user corrected or forbade later on; facts that were verified; files changed; *what was tried and failed*; and what to do next. The failures are the part people forget and the part that prevents going in circles.
 
 ### 5 · 🏗️ How it works internally
 
@@ -412,7 +413,7 @@ flowchart LR
 Two refinements used by coding harnesses such as Claude Code (`/compact`), Copilot CLI and OpenHands:
 
 - **Save the originals first** and mention in the summary where they are. Then nothing is truly lost.
-- **Do the cheap thing before the expensive one.** First replace old tool results with placeholders. Only if that is not enough, pay a model to summarise.
+- **Do the cheap thing before the expensive one.** First replace old tool results with placeholders. Only if that is not enough, pay a model to summarise. Placeholders also change earlier text, so the cache is lost from the first one onward: clear many results in one go, not one per call.
 
 There is one interaction with chapter 01 to know about. On recent Claude models, thinking blocks are tied to everything before them. After you rewrite the history, old thinking blocks in the kept part no longer match, and the request may be refused. Prefer the provider's own compaction or context editing on those models, or start the new conversation with no old thinking blocks.
 
@@ -427,7 +428,7 @@ def buggy_sliding_window(messages: list[dict], keep_last: int = 3) -> list[dict]
     return [messages[0]] + messages[-keep_last:]
 ```
 
-This version uses a simplified form of the Chat Completions messages from chapter 01: `tool_calls`, and results with `role: "tool"`. (Real calls also carry a type and their arguments as a JSON string, and `is_error` is our own field. Many harnesses keep such an internal form and translate it for each provider.) To run without a model, it builds the summary from the first line of each result. In production a model would fill in the same fields.
+This version uses a simplified form of the Chat Completions messages from chapter 01: `tool_calls`, and results with `role: "tool"`. (Real calls also carry a type and their arguments as a JSON string, and `is_error` is our own field. Many harnesses keep such an internal form and translate it for each provider.) To run without a model, it builds the summary from the first line of each result, and copies later messages from the user word for word. In production a model would fill in the same fields.
 
 ```python
 # 🟢 Groups calls with their results, then folds older groups into a structured summary
@@ -444,6 +445,7 @@ class StructuredHandoffCheckpoint:
     verified_facts: List[str]
     files_modified: List[str]
     failed_attempts_do_not_repeat: List[str]
+    later_user_messages: List[str]
     open_next_steps: List[str]
 
 
@@ -530,9 +532,12 @@ def compact_at_watermark(
     facts: List[str] = list(prior.get("verified_facts", []))
     modified: List[str] = list(prior.get("files_modified", []))
     failed_attempts: List[str] = list(prior.get("failed_attempts_do_not_repeat", []))
+    user_messages: List[str] = list(prior.get("later_user_messages", []))
     for grp in evicted_groups:
         for msg in grp:
-            if msg.get("role") == "tool":
+            if msg.get("role") == "user":        # a correction or a new limit must not vanish
+                user_messages.append(str(msg["content"]))
+            elif msg.get("role") == "tool":
                 headline = (str(msg["content"]).splitlines() or ["(no output)"])[0]
                 if msg.get("is_error"):
                     failed_attempts.append(headline)
@@ -546,6 +551,7 @@ def compact_at_watermark(
         verified_facts=facts,
         files_modified=modified,
         failed_attempts_do_not_repeat=failed_attempts,
+        later_user_messages=user_messages,
         open_next_steps=["Verify fix with integration tests on preserved tail state"],
     )
     checkpoint_json = json.dumps(asdict(checkpoint), sort_keys=True, separators=(",", ":"))
@@ -595,9 +601,9 @@ The conversation is 2,329 characters, over the trigger of 2,500 × 0.75 = 1,875.
 2. **Fold.** The two older groups become a summary. It records `files_modified: ["src/auth_cache.py"]` and, under failures, that `socket_timeout=0.01` broke the TLS handshake.
 3. **Keep.** The last two groups stay exactly as they were.
 
-The result is 727 characters, 69% smaller, and `validate_wire_integrity` confirms that every call still has its result.
+The result is 754 characters, 68% smaller, and `validate_wire_integrity` confirms that every call still has its result.
 
-When the conversation fills up again, the first message is our own summary. The program recognises it, keeps the original goal, and adds the new facts and failures to the old lists, so summaries are not nested inside each other. Those lists still grow, so in a very long run you must prune them too.
+When the conversation fills up again, the first message is our own summary. The program recognises it, keeps the original goal, and adds the new facts, failures and user messages to the old lists, so summaries are not nested inside each other. Those lists still grow, so in a very long run you must prune them too.
 
 ### 8 · ⚠️ Caveats & production gotchas
 
@@ -626,7 +632,7 @@ Use compaction for work that can run for hours, such as coding, research and inc
 
 Test it with awkward histories: parallel calls, failed results, thinking blocks. For every possible number of kept groups, check that no result is orphaned. In production, measure how often an agent repeats a command after compaction that it had already run before. That number tells you whether the summary is doing its job.
 
-- [Anthropic: context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing) and [OpenAI: compaction](https://developers.openai.com/api/docs/guides/compaction).
+- [Anthropic: compaction](https://platform.claude.com/docs/en/build-with-claude/compaction) and [context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing); [OpenAI: compaction](https://developers.openai.com/api/docs/guides/compaction).
 - Wang et al., [*OpenHands*](https://arxiv.org/abs/2407.16741).
 
 Compaction keeps one conversation going. The last problem is what the agent should know when the next one starts.
@@ -1030,7 +1036,7 @@ Suppose the agent then connects to the wrong database. You look up the request, 
 
    <details><summary>Answer</summary>
 
-   The original goal word for word, verified facts, files changed (with a reminder to open them again before editing), approaches that failed and why, and the next steps. Without the failures, a fresh context will propose the same obvious wrong fix.
+   The original goal word for word, later corrections from the user, verified facts, files changed (with a reminder to open them again before editing), approaches that failed and why, and the next steps. Without the failures, a fresh context will propose the same obvious wrong fix.
 
    </details>
 
