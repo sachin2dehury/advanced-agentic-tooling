@@ -222,7 +222,7 @@ with team        8         3,540        $0.1572    $0.1875    $0.3025
 
 **The check.** `check` accepts a finding only if it is about the assigned file and the quoted line really stands in it. A helper that invents evidence is caught in code, before the lead builds on it. A quote proves that the line exists, not that the conclusion is right.
 
-**The deadline.** `delegate` waits 60 seconds at most. Results that arrived are kept, and a missing one is reported as `failed`, so that the lead knows about the gap. The program stops *waiting*; it cannot stop a stuck thread in Python. That is why each helper also has a step limit, and why its network calls need their own timeouts.
+**The deadline.** `delegate` waits 60 seconds at most. Results that arrived are kept, and a missing one is reported as `failed`, so that the lead knows about the gap. The program stops *waiting*; it cannot stop a stuck thread in Python, and Python will not even exit until that thread ends. That is why each helper also has a step limit, and why its network calls need their own timeouts.
 
 **The bill.** Read the last table slowly, because it contradicts a popular belief. The team made *more* calls and the investigation itself cost *more*, since every helper pays for its own instructions. What the team bought is the middle column: the main conversation is 3,540 tokens long and not 50,063. Each later call re-reads that history, so each later call is cheaper. Here the extra $0.031 is earned back after about seven more calls ($0.0047 saved on each). After forty, the team has saved a third.
 
@@ -295,7 +295,7 @@ Leave out the last one and a helper that finds nothing will often report the lea
 
 **Which model.** Helpers that search can often use a small, cheap model, while the lead uses a stronger one. Measure this: a weak helper that misses the key line spoils the lead's answer without anyone noticing.
 
-**How it looks in products** (December 2026). In Claude Code a subagent has its own context, instructions, tools and permissions; the built-in *Explore* one is read-only. By default subagents may start further ones up to three levels deep, and a setting turns that off. The same product also offers a **fork**, a helper that *inherits* the whole conversation. A fork is better when the background is hard to put into words, and it can reuse the parent's cached prompt. It gives up fresh eyes.
+**How it looks in products** (December 2026). In Claude Code a subagent has its own context, instructions, tools and permissions. The built-in *Explore* one is meant for searching: it has no tools for editing files, but it can still run shell commands, so your permission rules must stop the ones that change things. It also starts without the project's `CLAUDE.md`. By default subagents may start further ones up to three levels deep, and a setting turns that off. The same product also offers a **fork**, a helper that *inherits* the whole conversation. A fork is better when the background is hard to put into words, and it can reuse the parent's cached prompt. It gives up fresh eyes.
 
 ### 6 · 💻 Concrete Example (`🔴 Lossy Roleplay Chain` vs. `🟢 Context-Isolated Map-Reduce + Fresh Verifier`)
 
@@ -752,6 +752,7 @@ retry gives the same task: True
 ### 8 · ⚠️ Caveats & production gotchas
 
 - **Say on whose behalf you are calling.** If your agent uses one fixed key for everything, the supplier cannot tell Alice's request from Bob's, and a trick on your agent gets the powers of both. Send a short-lived token for this user and this partner. Chapter 10 shows how.
+- **Do not let the card choose where your token goes.** The card names the address to call. The demo follows it blindly, which is safe only because both sides are on one machine. In production use HTTPS, and send the token only to a host you agreed with the partner. In the other direction, a server that calls a web address given by a client must refuse internal addresses, or the client can use it to reach your private network (*server-side request forgery*).
 - **Validate what comes back.** Check the artifact against a schema and your own data: right supplier, same amount? Its text may also contain instructions for your model.
 - **Decide what happens when nobody answers.** A task in `input required` can be forgotten. Set a deadline, tell a person, and cancel.
 - **Pass the trace ID along.** Send the standard `traceparent` header with each call, or your trace ends at the border. The partner may still not show you their side.
@@ -848,7 +849,7 @@ Answer aloud before you open each one.
 
    <details><summary>Answer</summary>
 
-   They start with an empty conversation. Whatever the parent learned is unknown to them unless it is in the brief or in a file they load. Put stable rules in `AGENTS.md`, and make sure your harness gives it to subagents. Put the goal, known facts, limits and reply format in the brief. To check, read the brief as if you had just joined: could you do the job?
+   They start with an empty conversation. Whatever the parent learned is unknown to them unless it is in the brief or in a file they load. Put stable rules in `AGENTS.md`, and make sure your harness gives it to subagents. This is not automatic: Claude Code's built-in *Explore* and *Plan* helpers skip `CLAUDE.md` on purpose, to stay fast and cheap. Put the goal, known facts, limits and reply format in the brief. To check, read the brief as if you had just joined: could you do the job?
 
    </details>
 

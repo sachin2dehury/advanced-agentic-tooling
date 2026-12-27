@@ -264,13 +264,13 @@ Several details matter more than they seem to:
 - **The confirmation box was a surprise.** After Save, the page changed and showed a dialog. The agent saw it because every action returns a fresh outline. A fixed script written last year would have reported success without saving anything.
 - **References expire.** After the page was saved and loaded again, the same text box had a new name, `f1e1207`. The harness numbers each outline and refuses an action that was planned on an older one.
 - **The program checks the server, not the sentence.** "The rate is now 1.10" is a claim. `SERVER HAS 1.10` is a fact.
-- **The person sees the effect, not just a button.** "Click Confirm change" tells nobody anything. `describe` reads the live value and the new one from the page itself, not from the model's words.
+- **The person sees the effect, not just a button.** "Click Confirm change" tells nobody anything. `describe` shows the value the page had when it was opened and the one now in the form. Both come from the page itself, not from the model's words.
 - **The harness limits where the browser may go.** `open` accepts only the portal, and `page.route` blocks requests to other sites that links or scripts start. (It does not see where a redirect leads, so real systems also limit the network outside the browser.)
 - **It asks a person before a click.** Here it asks twice, once for a harmless button that only opens a dialog. It has no way of knowing that: from the outside, every click looks alike.
 
 That last point has no perfect answer. In practice you list the buttons that are safe on *your* pages, and ask about all others.
 
-Try this: change the goal value from 1.10 to 9.99 in the model and add a rule in `Browser.fill` that refuses rates outside 0.5 to 2.0. That is business validation, and it belongs in the tool.
+Try this: change the `text` that the scripted model types from `1.10` to `9.99`, and add a rule in `Browser.fill` that refuses rates outside 0.5 to 2.0. That is business validation, and it belongs in the tool. You should see an `ERROR` as the result of `fill`, no question to the person, the answer *I stopped without changing the rate*, and `SERVER HAS 1.08 -> NOT CHANGED`.
 
 ---
 
@@ -338,7 +338,7 @@ You do not have to write this yourself. **Playwright MCP** offers the same idea 
 {"mcpServers": {"playwright": {"command": "npx", "args": ["@playwright/mcp@latest", "--isolated"]}}}
 ```
 
-`--isolated` starts with an empty browser profile, without your cookies. Its option `--allowed-origins` looks like a security setting, but its documentation says plainly that it is *not* a security boundary and does not cover redirects. Limit the network outside the browser instead (chapter 06).
+`--isolated` starts with an empty browser profile, without your cookies. `@latest` is convenient for a first try, but it runs whatever was published last; for real work write the exact version you have tested in its place. The option `--allowed-origins` looks like a security setting, but its documentation says plainly that it is *not* a security boundary and does not cover redirects. Limit the network outside the browser instead (chapter 06).
 
 ### 7 · 🔍 Step-by-Step Dry Run / State Trace
 
@@ -517,6 +517,7 @@ The first line shows the pleasant case: an image resized to exactly the mouse's 
 ### 8 · ⚠️ Caveats & production gotchas
 
 - **Old screenshots pile up.** Twenty-five pictures at 1440 × 900 are 42,900 tokens, read again on every call. Keep the latest two or three in the conversation and a line of text for each earlier step ("opened customer 88, saw balance 0.00"). Removing pictures changes the history and breaks the cache from that point, so remove several at once rather than one each turn (chapter 03). Do not keep them all in your trace by default, because screenshots are full of private data. Store the ones you need separately, with limited access and a short lifetime.
+- **A second monitor shifts everything.** The converter assumes one screen whose top left corner is (0, 0). If you capture another one, add that screen's own position, which can be negative. One virtual screen per agent avoids the problem.
 - **Typing goes to whatever has the focus.** After a click, check that the field is active before typing. Otherwise a password may land in a chat window.
 - **A picture can carry instructions.** Text in an email or image on the screen can address the model, as on a web page.
 - **Never run it on your own desktop.** Use a virtual machine or container with its own screen, a limited account and restricted network. On Linux, `Xvfb` provides a screen that exists only in memory.
