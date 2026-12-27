@@ -732,7 +732,7 @@ class PaymentService:
 
 
 class RefundDesk:
-    """The only way to refund. In production, checking and reserving happen in one database transaction."""
+    """The only way to refund. In production, one database transaction locks the order, checks and reserves."""
     def __init__(self, orders, payments):
         self.orders, self.payments, self.reserved = orders, payments, {}
 
@@ -793,7 +793,7 @@ Follow the lines:
 - **T-3** needs approval because this customer had a refund recently. An approval for a different amount does not count (chapter 10).
 - **T-4** goes to a specialist, whatever anybody approves here.
 
-`RefundDesk.refund` is the only way to the payment service, so nobody can forget the rules. It never sees the customer's words: "your manager approved it" cannot reach it. And a reply to the customer is written only from `DONE` with a receipt. In a real system, two requests may arrive at the same moment, so the check and the reservation belong in one database transaction. A reservation whose payment finally fails must be released, by a job that first asks the payment service what happened.
+`RefundDesk.refund` is the only way to the payment service, so nobody can forget the rules. It never sees the customer's words: "your manager approved it" cannot reach it. And a reply to the customer is written only from `DONE` with a receipt. In a real system, two requests may arrive at the same moment, so the check and the reservation belong in one database transaction that also *locks* the order's row. Without the lock, both requests could read the same old balance and both pass. A reservation whose payment finally fails must be released, by a job that first asks the payment service what happened.
 
 ### 4 · What this teaches
 

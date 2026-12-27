@@ -1,6 +1,6 @@
 # 07 · Multi-Agent Systems, Subagent Topologies & Protocols
 
-At three in the morning, 41 invoices fail with the same error. The cause is in one of three places: the rate service's log, the list of deployments, or the configuration history. Each is long and mostly noise. One agent could read all three. Or it could send three helpers, one to each file, and read only what they bring back.
+At three in the morning, 41 invoices fail with the same error. The cause is in one of three places: the rate service's log, the list of deployments, or the configuration history. Each is long and mostly noise. The retries that chapter 06 added did not help: when a service is overloaded, asking three times without a pause only adds to the queue. One agent could read all three. Or it could send three helpers, one to each file, and read only what they bring back.
 
 This chapter is about when the second way is worth it. The short answer: when a helper can read a great deal and report very little. In most other cases several agents cost more, take longer to debug and do worse than one.
 
@@ -21,7 +21,7 @@ This chapter is about when the second way is worth it. The short answer: when a 
 
 A **subagent** is a second conversation with a model, started by the first one. It has its own messages, its own tools and its own limits. It sees nothing of the conversation that started it. When it finishes, only its final answer goes back, and everything it read is thrown away.
 
-From the outside, a subagent is a tool. The first agent, called the **lead** or *parent*, calls `delegate` with some text and gets some text back. Inside that tool runs the same loop you wrote in chapter 00.
+From the outside, a subagent is a tool. The first agent, called the **lead** or *parent* (chapter 02 called it the *orchestrator*, and its helpers *workers*), calls `delegate` with some text and gets some text back. Inside that tool runs the same loop you wrote in chapter 00.
 
 An Android comparison helps a little: you move slow work off the main thread so that the interface stays responsive, and post back only the result. Here you move noisy *reading* out of the main context so that the context stays small. The comparison breaks down in one respect. A thread shares memory with the rest of the app, while a subagent knows only what you wrote in its brief.
 
@@ -427,7 +427,7 @@ flowchart LR
 
 With **lead and workers**, the user speaks only to the lead. Workers are like function calls.
 
-In a **hand-over** (often written *handoff*), the active agent changes and the new one answers the user directly. It is simpler than it sounds. The model calls a tool named something like `transfer_to_billing`, and the harness then changes two things for the next model call: the instructions and the list of tools. The conversation carries on. Triage might have access to one tool and billing to six; nobody has to see sixty.
+In a **hand-over** (often written *handoff*), the active agent changes and the new one answers the user directly. (The *handoff checkpoint* in chapter 03 was something else: a summary that lets the same work continue in a shorter context.) It is simpler than it sounds. The model calls a tool named something like `transfer_to_billing`, and the harness then changes two things for the next model call: the instructions and the list of tools. The conversation carries on. Triage might have access to one tool and billing to six; nobody has to see sixty.
 
 What the specialist sees of the earlier conversation is a decision. The OpenAI Agents SDK passes the whole history by default, and lets you filter it. Passing everything keeps details. It also carries over tool results the specialist does not need or may not be allowed to see, and exposes it to any instruction hidden in them.
 

@@ -451,7 +451,7 @@ A good judge answers `{"evidence": "'will be paid by Friday': none", "verdict": 
 **Then compare the judge with people.** Have someone who knows the subject label about a hundred examples, including many bad ones. Two shares describe the judge:
 
 - **TPR** (true positive rate): of the answers people call good, how many does the judge pass?
-- **TNR** (true negative rate): of the answers people call bad, how many does the judge fail?
+- **TNR** (true negative rate): of the answers people call bad, how many does the judge fail? Chapter 02 called this share the *recall* of a check. The word is avoided here because, for a judge, "recall" usually means the TPR.
 
 One overall "agreement" figure is not enough. If 95% of answers are good, a judge that passes *everything* agrees 95% of the time and catches nothing. Its TNR is 0.
 
@@ -742,13 +742,13 @@ if __name__ == "__main__":
 ### 7 · 🔍 Step-by-Step Dry Run / State Trace
 
 ```text
-invoke_agent invoice-agent | trace=3abdab7d, app.steps=3, app.outcome=answered
+invoke_agent invoice-agent | trace=ab0fb8b4, app.steps=3, app.outcome=answered
   chat claude-sonnet-5-6 | in=3021, cached=0%, out=24, $0.0078, tool_use
   execute_tool get_invoice |
   chat claude-sonnet-5-6 | in=3108, cached=97%, out=25, $0.0008, tool_use
   execute_tool requeue_invoice |
   chat claude-sonnet-5-6 | in=3175, cached=98%, out=23, $0.0007, end_turn
-invoke_agent invoice-agent | trace=f169e77f, app.steps=2, app.outcome=answered
+invoke_agent invoice-agent | trace=085f3ea5, app.steps=2, app.outcome=answered
   chat claude-sonnet-5-6 | in=3013, cached=0%, out=23, $0.0078, tool_use
   execute_tool get_invoice | error.type=KeyError
   chat claude-sonnet-5-6 | in=3084, cached=98%, out=22, $0.0007, end_turn

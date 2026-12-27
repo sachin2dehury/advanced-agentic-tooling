@@ -6,7 +6,7 @@ A guide to building AI agents that work outside a demo: how a language model tur
 
 You need to be able to program. The examples are in Python and explained as they appear. You do **not** need to know what a token, an embedding or an agent is. It is a companion to [`advanced-android`](https://github.com/sachin2dehury/advanced-android/blob/main/README.md).
 
-**Start with [00 · Introduction](00-introduction.md).** Within its first few pages you run a complete agent on your own machine, with no account and no libraries. Chapters 01 to 06 each extend that small agent, which looks after a failed invoice, in one direction: a real model, a workflow, a way to handle large results, remote tools, a searchable manual, and repairing the code that caused the failure. Each version is a separate short program you can run, and you see the messages it exchanges.
+**Start with [00 · Introduction](00-introduction.md).** Within its first few pages you run a complete agent on your own machine, with no account and no libraries. Chapters 01 to 11 each take that small agent, which looks after a failed invoice, one step further. It gets a real model, a workflow, a way to handle large results, remote tools, a searchable manual, and the ability to repair code. Then it gets helpers and a browser, is tested, is attacked with a planted instruction, and is released in stages. Each version is a separate short program you can run, and you see the messages it exchanges.
 
 > ⚠️ **Security notice:** the security exercises in [06](06-coding-agents-harnesses-and-sandboxes.md) and [10](10-security-guardrails-and-enterprise-governance.md) are for local test environments, made-up accounts, or systems you have written permission to test.
 
@@ -14,7 +14,7 @@ You need to be able to program. The examples are in Python and explained as they
 
 ## Choose Your Path
 
-**New to this? Read 00 to 12 in order.** Each chapter depends only on earlier ones. There are natural stopping points after [03](03-context-engineering-and-memory-architectures.md), when you can build a useful agent, and after [06](06-coding-agents-harnesses-and-sandboxes.md), when you can connect it to real systems safely. In each chapter, the opening lesson and its code come first; definitions, interview questions and checklists are for later.
+**New to this? Read 00 to 12 in order.** Each chapter depends only on earlier ones. There are natural stopping points after [03](03-context-engineering-and-memory-architectures.md), when you can build a useful agent, and after [06](06-coding-agents-harnesses-and-sandboxes.md), when you can connect it to real systems safely. After [11](11-fde-playbook-and-production-case-studies.md) you can test, secure and release what you built. In each chapter, the opening lesson and its code come first; definitions, interview questions and checklists are for later.
 
 If you already build agents:
 
@@ -61,22 +61,24 @@ flowchart TD
 ### Part III — Multi-Agent Topologies, Multimodal Surfaces & Evals
 | # | Chapter | What's inside |
 |---|---------|---------------|
-| 07 | [Multi-Agent Systems, Subagent Topologies & Protocols](07-multi-agent-systems-and-subagent-topologies.md) | **Context isolation vs. roleplay anti-patterns** · token amplification math (`~4–15×`) · Orchestrator-Worker Map-Reduce · **Fresh-Context Verification (`rubber-duck`)** · handoff state machines · **A2A (Agent2Agent Protocol)** Agent Cards & Task lifecycles vs. MCP |
-| 08 | [Browser Automation, Computer Use (CUA) & Multimodal Voice Agents](08-browser-computer-use-and-multimodal-agents.md) | **CDP Accessibility (`a11y`) snapshots (`@e12`)** vs. raw DOM vs. Set-of-Marks · pixel **Computer Use (CUA)** coordinate-scaling math & enterprise RPA replacement · **WebRTC Voice Agents**, `<500 ms` mouth-to-ear latency budgets, Semantic VAD & **barge-in transcript truncation** |
-| 09 | [Evals, Distributed Tracing & Continuous Reliability](09-evals-observability-and-continuous-reliability.md) | **Eval-Driven Development (EDD)** & Open/Axial failure taxonomy · outcome-state grading vs. trajectory lock-in · **Calibrated Binary LLM-as-a-Judge** (TPR/TNR bias correction) · **`pass@k` vs. `pass^k` (`τ-bench`)** · **OpenTelemetry `gen_ai.*`** distributed traces & online guardrails |
+| 07 | [Multi-Agent Systems, Subagent Topologies & Protocols](07-multi-agent-systems-and-subagent-topologies.md) | Three helpers, the messages they exchange and the bill · when splitting pays and when one agent is better · briefs, limits and evidence that code can check · fresh reviewers · hand-overs · A2A 1.0 for agents in other organisations |
+| 08 | [Browser Automation, Computer Use (CUA) & Multimodal Voice Agents](08-browser-computer-use-and-multimodal-agents.md) | One browser task from page outline to checked result · outlines, screenshots and numbered marks · converting coordinates for desktop control · voice: where the time goes (about 780 ms in the worked plan), turn-taking and interruptions |
+| 09 | [Evals, Distributed Tracing & Continuous Reliability](09-evals-observability-and-continuous-reliability.md) | An evaluation set built, scored and used to stop a bad release · reading failures first · grading results before steps · measuring a model judge against people · `pass@k` and `pass^k` · traces with OpenTelemetry |
 
 ### Part IV — Security, Forward Deployed Playbook & Master Reference
 | # | Chapter | What's inside |
 |---|---------|---------------|
-| 10 | [Agentic Security, Guardrails & Enterprise Governance](10-security-guardrails-and-enterprise-governance.md) | **Simon Willison's Lethal Trifecta** · Direct & Indirect Prompt Injection · Markdown exfiltration · **MCP Tool Poisoning, Rug Pulls & Confused Deputy OBO** · **CaMeL / Dual-LLM capability isolation** · OPA/middleware gates · `127.0.0.1` Control-vs-Variant security lab |
-| 11 | [The FDE Field Playbook, ADRs, Runbooks & Case Studies](11-fde-playbook-and-production-case-studies.md) | **The 30-Day Enterprise FDE Playbook** (Shadow → Walking Skeleton + Golden 50 → Draft Co-Pilot → Graduated Autonomy & Kill Switches) · model cascading & unit economics · **3 Production Case Studies** (Stripe-style one-shot coding minions, Enterprise Text-to-SQL semantic layer, Stateful Support Remediation) · **ADR-001** & **SEV-1 Runaway Agent Runbook** |
-| 12 | [Master Cheatsheet, Decision Matrices & Staff Interview Bank](12-cheatsheet-decision-matrix-and-interview-bank.md) | 60-second cockpit card · **7 Master Decision Tables** · **30 Commonly Confused Pairs** · **Numbers Every Agentic Engineer Should Know** · Top 15 Demo-to-Prod Traps · **Curated Canon of Tech Blogs, Papers & Specs** · **15 Staff Interview Q&As + 3 Full System Design Walkthroughs** |
+| 10 | [Agentic Security, Guardrails & Enterprise Governance](10-security-guardrails-and-enterprise-governance.md) | A planted instruction reaches a tool, and what stops it · the lethal trifecta · hostile tool descriptions · acting with the user's own rights · CaMeL and separate readers · a local lab with an unprotected control · audit logs, data and law |
+| 11 | [The FDE Field Playbook, ADRs, Runbooks & Case Studies](11-fde-playbook-and-production-case-studies.md) | What a forward deployed engineer does, over 30 days · one agent in four modes, from shadow to automatic · three case studies: coding agents at Stripe and Ramp (from published sources), and two composites labelled as invented · templates for a decision record and an incident runbook |
+| 12 | [Master Cheatsheet, Decision Matrices & Staff Interview Bank](12-cheatsheet-decision-matrix-and-interview-bank.md) | The guide on one page · 7 decision tables · 30 pairs people mix up · numbers and calculation drills · first checks when something breaks · 15 traps · 15 interview questions and 3 system designs with full answers |
 
 ---
 
 ## Versions
 
-Chapters 00 to 06 were checked against primary sources on 27 December 2026. Prices, versions and benchmark scores in them carry a date, because they will change; [the baseline table](00-introduction.md#ecosystem-baseline-for-this-guide) lists what was used.
+Specifications, prices, versions and published results in all chapters, 00 to 12, were checked against primary sources on 27 December 2026. They carry a date, because they will change; [the baseline section](00-introduction.md#ecosystem-baseline-for-this-guide) lists what was used, what was run and what was not.
+
+**No example has run against a live model.** In all programs but one, a short script plays the model. The exception, stage 1 in chapter 01, calls a paid model and was tested only against a simulated server. So the programs show how the software around a model behaves, not how well a particular model does.
 
 ---
 
@@ -123,7 +125,7 @@ Chapters 00 to 06 were checked against primary sources on 27 December 2026. Pric
 [Eval-Driven Development (EDD)](09-evals-observability-and-continuous-reliability.md) ·
 [Firecracker MicroVMs vs. gVisor vs. Docker](06-coding-agents-harnesses-and-sandboxes.md) ·
 [Forward Deployed Engineering (30-Day Plan)](11-fde-playbook-and-production-case-studies.md) ·
-[Fresh-Context Verification (`rubber-duck`)](07-multi-agent-systems-and-subagent-topologies.md) ·
+[Fresh-Context Verification](07-multi-agent-systems-and-subagent-topologies.md) ·
 [Git Worktrees for Parallel Agents](06-coding-agents-harnesses-and-sandboxes.md) ·
 [Lethal Trifecta & Prompt Injection](10-security-guardrails-and-enterprise-governance.md) ·
 [LLM-as-a-Judge Calibration](09-evals-observability-and-continuous-reliability.md) ·

@@ -39,7 +39,7 @@ Run stage 8. Then read the browser section, which is the most widely useful. The
 
 ### Stage 8 of the invoice agent: change a rate in a portal with no API
 
-The program starts a small web portal on your own machine and a real, invisible browser. The agent must change the EUR rate from 1.08 to 1.10. As before, a script stands in for the model; the browser, the page and the clicks are real. It needs Playwright, a library that controls browsers:
+The program starts a small web portal on your own machine and a real, invisible browser. The agent must change the EUR rate from 1.08 to 1.10, the same move that made the MCP server in chapter 04 ask a person before it re-queued the invoice. As before, a script stands in for the model; the browser, the page and the clicks are real. It needs Playwright, a library that controls browsers:
 
 ```text
 pip install playwright

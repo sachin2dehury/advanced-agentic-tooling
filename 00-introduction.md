@@ -55,7 +55,7 @@ The other terms you will keep meeting can wait until their chapters. This table 
 
 Here is the whole thing in one file, with no libraries. To keep it free and repeatable, the "model" is a small scripted function that picks the next step from the latest message. Chapter 01 swaps in a real model without touching the loop.
 
-Create a folder called `agent-lab`, save this as `invoice_agent.py`, and keep it. Chapters 01 to 06 import from it. Each adds one capability in its own small program, so you can run any of them without the others.
+Create a folder called `agent-lab`, save this as `invoice_agent.py`, and keep it. Chapters 01 to 11 build on it. Each adds one capability in its own small program, so you can run any of them without the others.
 
 ```python
 """Stage 0: a complete agent. The "model" is scripted, so no API key is needed."""
@@ -339,7 +339,7 @@ If you already build agents, these shorter routes will work, though you may need
 
 ## How Each Topic Is Structured
 
-In chapters 01 to 06, the opening lesson starts from zero and adds one capability to the invoice agent. The main sections after it go deeper, and most follow the same order so that you can find things again: a one-line summary, an analogy, the problem, why the design is the way it is, how it works inside, code, a trace of that code, pitfalls, common misconceptions, when to use it, and how to observe it with sources.
+In chapters 01 to 11, the opening lesson starts from zero and takes the invoice agent one step further. Up to 06 it gains abilities; from 07 it gets helpers and a browser, is tested, attacked, and finally released step by step. The main sections after it go deeper, and most follow the same order so that you can find things again: a one-line summary, an analogy, the problem, why the design is the way it is, how it works inside, code, a trace of that code, pitfalls, common misconceptions, when to use it, and how to observe it with sources.
 
 The last part of each chapter holds related design patterns, interview questions with answers, and a checklist that separates **hard rules** (breaking one causes an incident) from **judgement calls** (a sensible default with exceptions).
 
@@ -363,7 +363,13 @@ Prices, version numbers and benchmark scores carry an "as of" date. They will ag
 
 ## Ecosystem Baseline for This Guide
 
-Checked against primary sources on **27 December 2026** for chapters 00 to 06. You do not need to know these names yet.
+Specifications, prices and versions in chapters 00 to 12 were checked against primary sources on **27 December 2026**.
+
+**What was run.** Every complete Python program in the guide, on Windows with Python 3.13.17. The libraries were LangGraph 1.3.5, the Temporal SDK 1.38, the MCP SDK 2.4, Playwright 1.64 with Edge, OpenTelemetry SDK 1.46 and sqlglot 30.41. All ended as the text says, including stage 9, which stops with an error code on purpose. The exception is stage 1 in chapter 01: it calls a paid model, so it was tested only against a simulated server. The SQL that separates regions in chapter 11 was run on PGlite, a small build of PostgreSQL.
+
+**What was not run.** Nothing ran against a live model; elsewhere a script plays the model. Blocks marked `# fragment`, the `bwrap` command in chapter 06, the runbook commands in 11 and the commands in 12 were not run. Treat any other shell command or SQL as untested unless the text says otherwise.
+
+The table lists what the guide *describes*, which is more than what was run. You do not need to know these names yet.
 
 | Layer | What the guide refers to | Covered in |
 |---|---|---|
@@ -374,9 +380,9 @@ Checked against primary sources on **27 December 2026** for chapters 00 to 06. Y
 | Instructions for agents | `SKILL.md` (Agent Skills), `AGENTS.md` | [04](04-model-context-protocol-mcp-and-connectors.md), [06](06-coding-agents-harnesses-and-sandboxes.md) |
 | Vector search in Postgres | pgvector 1.0 | [05](05-rag-agentic-search-and-enterprise-knowledge.md) |
 | Coding harnesses and sandboxes | Claude Code, GitHub Copilot CLI, Codex CLI; Firecracker, gVisor, Seatbelt, bubblewrap | [06](06-coding-agents-harnesses-and-sandboxes.md) |
-| Agent-to-agent protocol | A2A | [07](07-multi-agent-systems-and-subagent-topologies.md) |
-| Browser, desktop and voice | Playwright accessibility snapshots, computer use, WebRTC | [08](08-browser-computer-use-and-multimodal-agents.md) |
-| Tracing | OpenTelemetry `gen_ai.*` conventions | [09](09-evals-observability-and-continuous-reliability.md) |
+| Agent-to-agent protocol | A2A 1.0 | [07](07-multi-agent-systems-and-subagent-topologies.md) |
+| Browser, desktop and voice | Playwright (1.64) accessibility snapshots, computer use, WebRTC | [08](08-browser-computer-use-and-multimodal-agents.md) |
+| Tracing | OpenTelemetry `gen_ai.*` conventions (v0.1.0, still in development) | [09](09-evals-observability-and-continuous-reliability.md) |
 
 ---
 
