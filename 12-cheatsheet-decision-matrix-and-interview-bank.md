@@ -411,13 +411,13 @@ These go across chapters. A strong answer has four parts: the underlying fact, t
 
    <details><summary>Answer</summary>
 
-   *The fact.* The schema works while the model writes: the server compiles it into a machine with states and sets the score of every token that would break the format to minus infinity. So the *shape* is certain. Truth and permission are not part of the machine.
+   *The fact.* The schema works while the model writes: the server compiles it into a machine with states and sets the score of every token that would break the format to minus infinity. So the *shape* of a complete reply can be relied on. Truth and permission are not part of the machine.
 
    *How it fails.* `{"amount": 99999}` is valid. So is `{"to": "someone@evil.example"}` after an injected email. And a strict schema can cause invention: if a contract number is required and the document has none, every honest answer is forbidden and some number becomes certain.
 
    *What to add.* A legal "unknown" for every uncertain field. Then three checks in code, in this order: does the value exist in our records, may *this* person do it (identity from a verified token), and is it within the limit? What cannot be undone also needs an approval bound to the exact action.
 
-   *How I would check.* Put impossible values, missing facts and hostile text into the test set, and confirm that code refuses them, not the model. Also check the stop reason first, because a reply cut off at `max_tokens` need not match the schema at all. ([01](01-llm-inference-and-tool-calling-internals.md), [10](10-security-guardrails-and-enterprise-governance.md))
+   *How I would check.* Put impossible values, missing facts and hostile text into the test set, and confirm that code refuses them, not the model. Also check the stop reason first, because a refusal, a reply cut off at `max_tokens`, or one that Anthropic marks `schema_enforcement_failed` need not match the schema at all. ([01](01-llm-inference-and-tool-calling-internals.md), [10](10-security-guardrails-and-enterprise-governance.md))
 
    </details>
 
