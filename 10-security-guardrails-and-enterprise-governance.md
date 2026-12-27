@@ -194,7 +194,7 @@ Look at where the rule gets its facts. `CONTACTS` comes from your records. The r
 
 The second check, for the account number itself, is weaker. An attacker could ask for the number written backwards or in words. Keep such filters as an extra net, never as the main one.
 
-There is an even better repair that needs no guard at all. Why does `get_customer` return a bank account number to an agent that explains failed invoices? Remove the field, and there is nothing to steal. Try it: delete `bank_account` from the tool result and see what the attacker gets.
+There is an even better repair that needs no guard at all. Why does `get_customer` return a bank account number to an agent that explains failed invoices? Remove the field, and there is nothing to steal. Try it: delete `bank_account` from the tool result and see what the attacker gets. (In the first run, an email that says *Account: not found*.)
 
 ---
 
@@ -378,7 +378,7 @@ sequenceDiagram
     H->>I: exchange Alice's token for one for billing
     I-->>H: sub=alice, aud=billing, scope=read, 5 minutes
     H->>S: get_invoice + that token
-    S->>S: check signature, aud, exp, scope, owner
+    S->>S: check signature, issuer, aud, exp, scope, owner
     S-->>H: Alice's invoice only
 ```
 
@@ -403,7 +403,7 @@ if not url.startswith("http://localhost"):                        # 3. thousands
     requests.get(url)                                             #    and it follows redirects
 ```
 
-This program has one small function for each check. The token here is a plain dictionary. We assume a signed token whose signature a library has already verified. Some sign-in services issue *opaque* tokens instead, random strings that mean nothing to you; then the server asks the service what they stand for.
+This program has one small function for each check. The token here is a plain dictionary. We assume a signed token whose signature and issuer (`iss`, the sign-in service that made it) a library has already verified, with the issuer and the signing method fixed in your configuration and not taken from the token. Some sign-in services issue *opaque* tokens instead, random strings that mean nothing to you; then the server asks the service what they stand for.
 
 ```python
 """Three checks between an agent and other people's tools and addresses."""
@@ -443,13 +443,21 @@ def read_invoice(claims, invoice_id, owners, now=1_000):
 
 
 # 3. Web addresses must be on the list and lead to a public machine.
+NAT64 = ipaddress.ip_network("64:ff9b::/96")              # IPv6 addresses that wrap any IPv4 address
+
+
+def is_public(text):
+    address = ipaddress.ip_address(text)
+    return address.is_global and not address.is_multicast and address not in NAT64
+
+
 def safe_address(url, allowed_hosts, lookup=socket.getaddrinfo):
     parts = urlsplit(url)
     if parts.scheme != "https" or parts.hostname not in allowed_hosts or parts.port not in (None, 443):
         raise Refused("only https on port 443 to approved hosts")
     addresses = {record[4][0] for record in lookup(parts.hostname, 443, proto=socket.IPPROTO_TCP)}
-    if not addresses or not all(ipaddress.ip_address(a).is_global for a in addresses):
-        raise Refused(f"{parts.hostname} leads to a private address {sorted(addresses)}")
+    if not addresses or not all(is_public(a) for a in addresses):
+        raise Refused(f"{parts.hostname} leads to an address that is not public {sorted(addresses)}")
     return sorted(addresses)[0]                            # connect to exactly this one
 
 
@@ -476,7 +484,8 @@ if __name__ == "__main__":
 
     hosts = {"docs.partner.example"}
     for label, address in (("public address", "93.184.216.34"), ("cloud metadata address", "169.254.169.254"),
-                           ("carrier-grade NAT address", "100.100.100.200")):
+                           ("carrier-grade NAT address", "100.100.100.200"),
+                           ("metadata address inside IPv6", "64:ff9b::a9fe:a9fe")):
         attempt(label, lambda: safe_address("https://docs.partner.example/spec", hosts,
                                             lambda host, port, proto: [(2, 1, 6, "", (address, port))]))
     attempt("not on the list", lambda: safe_address("https://127.0.0.1/", hosts))
@@ -491,14 +500,16 @@ Alice reads her invoice            ok       contents of INV-9042
 Alice's agent asks for Bob's       REFUSED  no such invoice
 token meant for another service    REFUSED  token is for another service or has expired
 public address                     ok       93.184.216.34
-cloud metadata address             REFUSED  docs.partner.example leads to a private address ['169.254.169.254']
-carrier-grade NAT address          REFUSED  docs.partner.example leads to a private address ['100.100.100.200']
+cloud metadata address             REFUSED  docs.partner.example leads to an address that is not public ['169.254.169.254']
+carrier-grade NAT address          REFUSED  docs.partner.example leads to an address that is not public ['100.100.100.200']
+metadata address inside IPv6       REFUSED  docs.partner.example leads to an address that is not public ['64:ff9b::a9fe:a9fe']
 not on the list                    REFUSED  only https on port 443 to approved hosts
 ```
 
 - The changed description added one sentence, and the fingerprint no longer matches. The lock does not decide whether the sentence is bad. It makes sure that a person looks.
 - Alice's agent was tricked into asking for Bob's invoice. The token says `alice`, so she gets nothing. The answer is the same as for an invoice that does not exist, so she does not even learn that it does.
-- An approved name that suddenly leads to an internal address is refused. The last address, `100.100.100.200`, is from a range that is neither "private" nor "public" in the usual lists. Alibaba Cloud keeps its machine credentials there. Python's `is_private` says *False* for it; `is_global` gets it right. Ask "is it public?" and not "is it private?".
+- An approved name that suddenly leads to an internal address is refused. The address `100.100.100.200` is from a range that is neither "private" nor "public" in the usual lists. Alibaba Cloud keeps its machine credentials there. Python's `is_private` says *False* for it; `is_global` gets it right. Ask "is it public?" and not "is it private?".
+- `is_global` alone is not enough either. It says *True* for multicast addresses, which reach groups of machines on a local network, and for `64:ff9b::a9fe:a9fe`. That is `169.254.169.254` written inside an IPv6 address, which networks with NAT64 translate back. `is_public` therefore refuses both. A list like this is easily one case short, so also block internal addresses in the network itself.
 
 `safe_address` returns the address it checked. Your HTTP library must then really connect to that address while still using the original name for the certificate. Few libraries make this easy, which is one more reason for a proxy.
 
@@ -938,15 +949,15 @@ A useful test: choose one refund from last month and ask, *who decided this, on 
 
 **The law** (as of 27 December 2026; general information, not legal advice):
 
-- **EU AI Act.** Transparency duties, such as telling people that they are talking to a machine, have applied since 2 August 2026. The strict rules for *high-risk* systems, for example in hiring, credit or education, were postponed by a 2026 amendment: to 2 December 2027 for stand-alone systems and 2 August 2028 for those built into regulated products.
-- **India's Digital Personal Data Protection Act.** The Rules were published in November 2025. Most duties for organisations, such as notice, security safeguards and reporting of breaches, apply eighteen months after that, in May 2027.
+- **EU AI Act.** Transparency duties, such as telling people that they are talking to a machine, have applied since 2 August 2026. The duty to mark generated text, sound and images in a machine-readable way applies from the same day to new systems, and since 2 December 2026 to those already on the market. The strict rules for *high-risk* systems, for example in hiring, credit or education, were postponed by a 2026 amendment: to 2 December 2027 for stand-alone systems and 2 August 2028 for those built into regulated products.
+- **India's Digital Personal Data Protection Act.** The Rules were published in November 2025. Most duties for organisations, such as notice, security safeguards and reporting of breaches, apply eighteen months after that, in May 2027. Shortening this period for some large organisations was discussed in 2026, so check before you plan.
 - **Data protection law such as the GDPR** applies to an agent as to any other software: a purpose, a legal basis, only the necessary data, deletion, and people's right to know what you hold about them.
 
 Ask a lawyer who knows the customer's country and industry. Your part is to know the facts they will ask for: which data, where, how long, who can see it, and who decides.
 
 ### When something goes wrong
 
-Decide in advance who may switch the agent off, how fast that works, and whom you must tell. Chapter 11 contains a complete runbook. For a suspected injection, also do this: keep the original text that caused it, search other conversations for the same text, clear any memory written since, and replace every key the agent could have read.
+Decide in advance who may switch the agent off, how fast that works, and whom you must tell. Some deadlines are short. In India, CERT-In (the national agency for cyber incidents) requires listed incidents, data leaks among them, to be reported within **6 hours** of noticing them. Under the GDPR, a breach of personal data must normally be reported to the authority within **72 hours**. Contracts with customers often set their own limit. So the customer's privacy and legal contacts belong in the first message, not in the final report. Chapter 11 contains a complete runbook. For a suspected injection, also do this: keep the original text that caused it, search other conversations for the same text, clear any memory written since, and replace every key the agent could have read.
 
 ---
 
