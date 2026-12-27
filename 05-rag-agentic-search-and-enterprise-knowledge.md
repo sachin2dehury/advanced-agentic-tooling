@@ -291,7 +291,8 @@ def build_contextual_chunks(
             continue
 
         # 2. Keep Markdown tables schema-intact; repeat header rows if oversized
-        if stripped.startswith("|") and cursor + 1 < len(lines) and lines[cursor + 1].strip().startswith("|---"):
+        rule = lines[cursor + 1].replace(" ", "") if cursor + 1 < len(lines) else ""
+        if stripped.startswith("|") and rule.startswith(("|-", "|:-")):    # |---|, | --- | and |:---|
             flush_paragraphs()
             table_header = f"{lines[cursor]}\n{lines[cursor + 1]}"
             cursor += 2
