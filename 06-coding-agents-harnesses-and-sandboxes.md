@@ -697,7 +697,7 @@ Assume that everything inside the sandbox may be hostile. Two rules follow:
 
 **1. Operating system restrictions.** The program runs on your normal kernel with a list of what it may do. macOS has *Seatbelt*. Linux combines *namespaces* (a private view of files and network, as set up by the tool `bubblewrap`), *Landlock* (rules about file access) and *seccomp* (a filter on system calls). Android uses the same family of ideas: every app has its own Linux user, SELinux rules and a seccomp filter.
 
-They start in milliseconds and suit a developer's laptop. Codex CLI uses Seatbelt on macOS and bubblewrap on Linux, with the network off by default. Claude Code has a similar sandbox for shell commands, which is off until you enable it. Its documentation says plainly that this is *not* a security boundary against someone who controls what the agent runs, and recommends a container or virtual machine for that.
+They start in milliseconds and suit a developer's laptop. Codex CLI uses Seatbelt on macOS and bubblewrap on Linux, with the network off by default. Claude Code has a similar sandbox, which is off until you enable it. It covers shell commands only: the built-in file tools, hooks and local MCP servers run outside it, and by default a sandboxed command can still read most of your files, credentials included. Its documentation says plainly that this is *not* a security boundary against someone who controls what the agent runs, and recommends a container or virtual machine for that.
 
 **2. A kernel in user space.** *gVisor* places its own small kernel, written in the memory-safe language Go, between the program and the real one. The part called *Sentry* answers most system calls itself, and *Gofer* handles files. The real kernel sees far fewer requests. The cost falls on programs that make very many system calls, such as `npm install`. You meet it as the container runtime `runsc`, in place of the usual `runc`. GKE Sandbox and Modal use it.
 
@@ -804,6 +804,7 @@ class SandboxEgressGateway:
     @staticmethod
     def _is_forbidden_ip(raw_ip: str) -> bool:
         addr = ipaddress.ip_address(raw_ip)
+        addr = getattr(addr, "ipv4_mapped", None) or addr      # ::ffff:100.64.0.1 is really IPv4
         if isinstance(addr, ipaddress.IPv4Address) and addr in CGNAT_NETWORK:
             return True
         return (
@@ -846,6 +847,8 @@ class SandboxEgressGateway:
             raise PermissionError(f"Egress blocked: only https:// allowed (got '{parsed.scheme}')")
         if not hostname:
             raise PermissionError("Missing destination hostname")
+        if parsed.port not in (None, 443):
+            raise PermissionError(f"Port {parsed.port} is not allowed")
 
         policy = self._host_policies.get(hostname)
         if policy is None:
@@ -856,7 +859,14 @@ class SandboxEgressGateway:
         # A real proxy must then connect to this checked address, not resolve the name again.
         self._assert_safe_destination_ips(hostname)
 
-        rewritten_headers = dict(req.headers)
+        # Header names ignore case: "authorization" and "Authorization" are the same header.
+        rewritten_headers = {
+            "Authorization" if name.lower() == "authorization" else name: value
+            for name, value in req.headers.items()
+        }
+        for name, value in rewritten_headers.items():
+            if name.lower() == "host" and value.lower() != hostname:
+                raise PermissionError(f"Host header '{value}' does not match '{hostname}'")
         auth_header = rewritten_headers.get("Authorization", "")
         for placeholder, rule in self._rules_by_placeholder.items():
             if placeholder in auth_header:
@@ -981,7 +991,7 @@ if __name__ == "__main__":
 | Uses an approved name that now points to an internal address | Refused: private address |
 | Uses `/repos/acme/app/%2e%2e/...` to climb out | Refused: ambiguous path |
 
-The last two are the kind of detail that decides whether such a proxy works. `%2e` is an encoded dot, so a simple "starts with" check would accept the path, while the server at the other end might read it as `/gists`. And because a name can change between the check and the connection (**DNS rebinding**), a real proxy must connect to the very address it checked.
+The last two are the kind of detail that decides whether such a proxy works. `%2e` is an encoded dot, so a simple "starts with" check would accept the path, while the server at the other end might read it as `/gists`. For the same reason the code refuses a `Host` header that names a different site from the URL: the proxy would check one name while the server at the other end acted on the other. And because a name can change between the check and the connection (**DNS rebinding**), a real proxy must connect to the very address it checked.
 
 ### 8 · ⚠️ Caveats & production gotchas
 
