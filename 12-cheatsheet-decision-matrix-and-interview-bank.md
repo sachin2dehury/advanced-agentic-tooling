@@ -173,7 +173,7 @@ Read the first two words, stop, and say the difference and why it matters. Then 
 
 **Context and memory**
 
-6. **Truncation / compaction.** Drops old messages, may separate a call from its result and loses the user's limits / replaces whole turn groups with a structured summary and keeps the goal word for word. ([03](03-context-engineering-and-memory-architectures.md))
+6. **Truncation / compaction.** Drops old messages, may separate a call from its result and loses the user's limits / replaces whole turn groups with a structured summary and keeps the goal and the user's later limits word for word. ([03](03-context-engineering-and-memory-architectures.md))
 7. **Episodic / semantic / procedural memory.** What happened / what is true now / how to do it. They need different stores: a searchable log, dated rows with one current value, and reviewed files. ([03](03-context-engineering-and-memory-architectures.md))
 
 **Tools and protocols**
@@ -272,18 +272,18 @@ Interviewers like quick estimates. Do these on paper first.
 
 ## Tooling, CLI & Trace Inspection Cheatsheet
 
-These assume a Unix shell with `jq`, a tool that filters JSON. File and table names are examples.
+These assume a Unix shell with `jq`, a tool that filters JSON. File and table names are examples. Leave out `--protocol-era modern` for an MCP server that speaks only the older protocol.
 
 ```bash
 # What does this MCP server really tell my model? Fingerprint of the complete definitions:
-npx @modelcontextprotocol/inspector --cli python invoice_server.py --method tools/list \
+npx @modelcontextprotocol/inspector --cli python invoice_server.py --method tools/list --protocol-era modern \
   | jq -S -c '.tools | sort_by(.name)' | sha256sum
 
 # Is caching working? Anthropic counts cached tokens separately, so add them up.
 jq '.usage | .cache_read_input_tokens / (.input_tokens + .cache_read_input_tokens + .cache_creation_input_tokens)' response.json
 
 # Crude alarm for hidden orders in tool descriptions. It misses clever ones: people still review.
-npx @modelcontextprotocol/inspector --cli python invoice_server.py --method tools/list \
+npx @modelcontextprotocol/inspector --cli python invoice_server.py --method tools/list --protocol-era modern \
   | jq -r '.tools[] | tojson' | grep -iE '<important>|ignore (all )?previous|\.ssh|\.env|curl '
 
 # How would the database run this query? EXPLAIN without ANALYZE does not execute it.
@@ -670,7 +670,7 @@ flowchart TD
 **Architecture, and what I rejected.**
 
 - *One microVM per task*, started from an encrypted snapshot of that customer's prepared repository, rebuilt after changes to the main branch and never shared. Rejected: containers, because customers would share a kernel. Aim to be ready within a few seconds, and measure it, because loading a large snapshot takes longer than starting an empty machine. After a restore, create new random seeds and keys, since copies of a snapshot start out identical.
-- *No real secret inside.* A proxy outside adds tokens by host, method and path, and is the only way out. Name lookups go through it too. The machine reaches the proxy over a private channel to the host (Firecracker offers *vsock* for this) and has no other network.
+- *No real secret inside.* A proxy outside adds tokens by host, method and path, refuses other ports and a `Host` header that does not match the address asked for, and is the only way out. Name lookups go through it too. The machine reaches the proxy over a private channel to the host (Firecracker offers *vsock* for this) and has no other network.
 - *The spine is a workflow:* fetch, implement, lint, test, open. Only "implement" and "repair" are agent loops, with limits on steps, money and time. Rejected: one free agent for everything, because required steps would sometimes be skipped.
 - *Saved progress* with Temporal or something like it, so that a dead worker does not lose a paid run. The branch name is made from the task. After an unclear reply, the code first looks for any pull request from that branch, open, merged or closed, and only then tries again.
 - *Context:* rules by folder, a few tools, exact edits with a syntax and language-server check after each, and read-only subagents for broad searches in large repositories. The main conversation is compacted well before the window is full, for example at 60,000 tokens.

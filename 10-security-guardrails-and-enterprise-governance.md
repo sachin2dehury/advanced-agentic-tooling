@@ -511,7 +511,7 @@ not on the list                    REFUSED  only https on port 443 to approved h
 - An approved name that suddenly leads to an internal address is refused. The address `100.100.100.200` is from a range that is neither "private" nor "public" in the usual lists. Alibaba Cloud keeps its machine credentials there. Python's `is_private` says *False* for it; `is_global` gets it right. Ask "is it public?" and not "is it private?".
 - `is_global` alone is not enough either. It says *True* for multicast addresses, which reach groups of machines on a local network, and for `64:ff9b::a9fe:a9fe`. That is `169.254.169.254` written inside an IPv6 address, which networks with NAT64 translate back. `is_public` therefore refuses both. A list like this is easily one case short, so also block internal addresses in the network itself.
 
-`safe_address` returns the address it checked. Your HTTP library must then really connect to that address while still using the original name for the certificate. Few libraries make this easy, which is one more reason for a proxy.
+`safe_address` returns the address it checked. Your HTTP library must then really connect to that address while still using the original name for the certificate and the `Host` header. Few libraries make this easy, which is one more reason for a proxy.
 
 ### 8 · ⚠️ Caveats & production gotchas
 
@@ -538,10 +538,10 @@ Locking descriptions costs you a review whenever a server is updated, as with an
 Look at what a server really tells your model. The Inspector prints the complete definitions:
 
 ```bash
-npx @modelcontextprotocol/inspector --cli python invoice_server.py --method tools/list
+npx @modelcontextprotocol/inspector --cli python invoice_server.py --method tools/list --protocol-era modern
 ```
 
-Read them as an attacker would. Then try the most important test for any multi-user system: sign in as one test user and ask the agent for the other one's record.
+(As in chapter 04, leave out `--protocol-era modern` for a server that speaks only the older protocol.) Read them as an attacker would. Then try the most important test for any multi-user system: sign in as one test user and ask the agent for the other one's record.
 
 - [MCP security best practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices) (for `2026-07-28`) — confused deputy, token passthrough, SSRF, state handles, local servers.
 - [RFC 8693](https://datatracker.ietf.org/doc/html/rfc8693) and [RFC 8707](https://datatracker.ietf.org/doc/html/rfc8707).
