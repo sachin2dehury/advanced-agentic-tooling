@@ -335,7 +335,7 @@ Raw chars: 1687 -> Masked chars: 433
 
 ### 9 · 🧠 Misconceptions
 
-**"A million-token window makes this unnecessary."** It removes one hard limit. Cost, delay and lost accuracy remain. Tests that hide one odd sentence in a long text (*needle in a haystack*) are close to solved; tests that need inference across the text, such as RULER and NoLiMa, are not.
+**"A million-token window makes this unnecessary."** It removes one hard limit. Cost, delay and lost accuracy remain. Be careful with the test usually quoted as proof, *needle in a haystack* (NIAH). It hides one sentence in a long text and asks for it in much the same words. Many models score almost perfectly, which shows only that they can find matching words. RULER also asks them to follow chains and combine facts; [NoLiMa](https://arxiv.org/abs/2502.05167) words the question differently from the hidden sentence. Scores fall much sooner on both.
 
 **"A summary by a small model is better than a preview."** Summaries cost a call and tend to lose exact line numbers, hashes and error codes. Start with the preview, and summarise when *meaning* matters more than exact text.
 
@@ -345,7 +345,19 @@ Use files and previews for logs, test output, query results, directory listings 
 
 ### 11 · 🔍 How to observe it & 📚 Primary references
 
-Record the size of every tool result, and look at the largest 5% per tool. One tool that regularly returns more than 10,000 tokens is usually the cheapest thing to fix. Also chart the total context size against the call number.
+Record the size of every tool result, and look at the largest 5% per tool. (Dashboards call the boundary **p95**: 95% of results are that size or smaller.) One tool that regularly returns more than 10,000 tokens is usually the cheapest thing to fix.
+
+Then record, for *every model call*, how big the context was and what it was made of. A single total tells you that there is a problem; the breakdown tells you where. An invented example:
+
+| Call | Total tokens | Tools and instructions | Conversation | Tool results |
+|---:|---:|---:|---:|---:|
+| 1 | 5,200 | 5,000 | 200 | 0 |
+| 8 | 21,000 | 5,000 | 3,000 | 13,000 |
+| 14 | 62,000 | 5,000 | 5,000 | 52,000 |
+
+At call 14, shorter instructions could save 5,000 tokens at most. The tool results are 84% of the total, so look there. They grew by 39,000 since call 8; list the individual results to see which tools are responsible. Add the percentage of your chosen limit, and a mark for each compaction, and the saw-blade shape described in the next section becomes visible.
+
+Take totals from the provider's usage numbers. With Anthropic, add fresh, cache-write and cache-read input, because `input_tokens` alone leaves out the cached part (chapter 01). The split between layers is your own estimate from a token counter.
 
 - Liu et al., [*Lost in the Middle*](https://arxiv.org/abs/2307.03172).
 - Hsieh et al., [*RULER*](https://arxiv.org/abs/2404.06654).
@@ -591,6 +603,15 @@ When the conversation fills up again, the first message is our own summary. The 
 
 - **Summaries of summaries fade.** After five rounds, early constraints blur, like a photocopy of a photocopy. Carry the original request forward word for word each time.
 - **Files may have moved on.** Line numbers the model remembers are now unreliable. Tell it to open a changed file again before editing.
+- **Be ready for a request that is already too big.** One huge tool result can jump straight past your watermark. If the input alone is larger than the window, Anthropic returns a 400 error saying "prompt is too long". OpenAI's Responses API also fails with a 400 by default; many client libraries know this case as `context_length_exceeded`. Sending the same request again can never work, so do not treat it like a rate limit. And do not ask the model to summarise that conversation, because the request to summarise would be too long as well. Instead:
+  1. Save the full conversation.
+  2. In code, replace the largest tool results with previews. Keep every result block and its ID, so the pairs stay intact.
+  3. Count the tokens again. If it now fits, compact as usual.
+  4. If it is still too big, remove the oldest complete turn groups, keeping the original goal, and count again. If that is not enough either, stop and tell the user. Send the request only when the count fits.
+
+  All of this rewrites the history, so the warning above about signed thinking blocks applies.
+
+  It is better to avoid this: check the size after *each tool result*, and leave room for the reply. A related case looks different. The input fits, but the reply runs into the end of the window. Claude 4.5 and later models then stop with `model_context_window_exceeded`. Treat that as a cut-off reply, and do not run its tool calls.
 - **Rules must not live only in the conversation.** If "never touch production" was said in turn 3, a summary can lose it. Keep rules in the instructions, and enforce the important ones in code.
 
 ### 9 · 🧠 Misconceptions
@@ -665,7 +686,15 @@ flowchart TD
     PICK --> WORK["Working context"]
 ```
 
-Extraction takes a model call. Do it after replying to the user, in the background, so that nobody waits for it.
+Turning a conversation into lasting memories is called **consolidation**: extract the facts, merge duplicates, close the ones that have changed. It takes at least one model call, and there are two moments to do it.
+
+**During the request**, often called *in the hot path*, the agent has a tool such as `save_memory` and uses it while it works. The memory is available at once, and the user can be told "I'll remember that". The price is a longer wait, and one more decision that distracts the model from the task.
+
+**In the background**, a separate job reads the conversation after it ends, or after some minutes of silence. Nobody waits, and seeing the whole conversation helps it tell a lasting preference from a passing remark. The price is delay: a conversation that starts straight away will not know the new facts yet.
+
+A good default is to do both, unequally. Save in the request only when the user explicitly asks ("remember that I use staging-v2"), and leave the rest to the background. LangMem, a library from the LangChain team, offers exactly this pair: memory tools for the agent and a background memory manager.
+
+Background jobs run twice sooner or later, or in the wrong order. Give each a key made from the conversation and its last message, so that a repeat changes nothing. A job that runs late must not replace a newer fact with an older one. Compare when each fact became *true* (valid time), not when the job ran, and keep the time you learned it separately. The code below simply refuses such a late fact; a full store would insert it into the history at the right place.
 
 ### 6 · 💻 Concrete Example (`🔴 Contradictory Flat Memory` vs. `🟢 SQLite Bitemporal + Decay + Core Paging Engine`)
 
@@ -767,9 +796,12 @@ class TieredAgentMemoryOS:
     ) -> int:
         cur = self.conn.cursor()
         prior_row = cur.execute(
-            "SELECT id FROM semantic_facts WHERE subject = ? AND predicate = ? AND expired_at_step IS NULL",
+            "SELECT id, valid_from_step FROM semantic_facts "
+            "WHERE subject = ? AND predicate = ? AND expired_at_step IS NULL",
             (subject, predicate),
         ).fetchone()
+        if prior_row is not None and valid_from_step < prior_row[1]:
+            raise ValueError("older than the current fact; add it to the history instead")
         # 1. Expire active belief FIRST so the partial UNIQUE index is never violated
         if prior_row is not None:
             cur.execute(
@@ -907,10 +939,13 @@ Avoid memory across runs when each case must be judged only on its own documents
 
 ### 11 · 🔍 How to observe it & 📚 Primary references
 
-Record which memories were placed in each request, by ID. When an answer is wrong because of one, you can find it, downvote it, and see where else it was used. Run a regular query for attributes with more than one current value; it should return nothing.
+Record which memories were placed in each request, by ID. This is **memory attribution**. For the request in our example the trace would hold `injected_fact_ids: [3]` and `injected_episode_ids: ["sess_88"]`.
+
+Suppose the agent then connects to the wrong database. You look up the request, see which facts it was given, and find the wrong one, along with every other request that used it. Present does not mean guilty, though. Run the case several times with the suspected memory and several times without it, because one good run may be luck. Downvote the fact if the difference is clear, or if you can check directly that it is false. Voting down everything that was in the prompt whenever something fails would soon bury good facts. The best signals for a vote are a correction from the user or a failed check that contradicts the fact itself. Run a regular query for attributes with more than one current value; it should return nothing.
 
 - Packer et al., [*MemGPT: Towards LLMs as Operating Systems*](https://arxiv.org/abs/2310.08560), and [Letta](https://docs.letta.com/).
 - Sumers et al., [*Cognitive Architectures for Language Agents*](https://arxiv.org/abs/2309.02427) — the four kinds of memory.
+- [LangMem: concepts](https://langchain-ai.github.io/langmem/concepts/conceptual_guide/) — memory in the request and in the background.
 - Rasmussen et al., [*Zep: A Temporal Knowledge Graph Architecture for Agent Memory*](https://arxiv.org/abs/2501.13956).
 
 ---
@@ -1029,7 +1064,8 @@ Record which memories were placed in each request, by ID. When an answer is wron
 - [ ] **Hard rule:** Give changing facts dates and allow one current value per attribute, enforced by the database.
 - [ ] **Judgement call:** Send noisy exploration to a subagent.
 - [ ] **Judgement call:** Let unconfirmed or downvoted memories fade.
-- [ ] **Judgement call:** Extract memories after replying, in the background.
+- [ ] **Judgement call:** Extract memories in the background, except when the user asks for something to be remembered.
+- [ ] **Judgement call:** Record the size and make-up of the context for each call, and the IDs of the memories in it.
 - [ ] **Judgement call:** Review changes to procedural files like code.
 - [ ] **Judgement call:** Limit self-edited core memory to a few thousand characters per block.
 - [ ] **Judgement call:** After compaction, open changed files again before editing them.

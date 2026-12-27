@@ -261,6 +261,10 @@ flowchart TD
 
 **Checking in order of speed.** First syntax, in milliseconds. Then types, from the language server or compiler. Then the one test that covers the change. The full suite runs once at the end. Running a twelve-minute suite after every edit would make the agent unusable.
 
+The type step deserves more attention than it usually gets. Suppose the agent changes `fetchRate()` to return `Double?` instead of `Double`. The edited file is fine; three *other* files no longer compile. A syntax check of the edited file sees nothing. In Python or JavaScript, a test finds the problem only if it happens to run that code. A type checker run over the project names all three files, with line numbers. A language server is quicker, but many report only on files that are open, so use it for fast feedback and the full type check before finishing. Common ones are `pyright` or `mypy` for Python, `tsserver` for TypeScript, `gopls` for Go and `rust-analyzer` for Rust. In a Gradle project the compiler does this job. Compile the modules that *use* the changed one as well, since the broken callers may be there.
+
+Two habits make this feedback useful. Send back only problems that are *new* since the edit, or a project with 400 old warnings will drown the agent. And wait until the server has caught up: it reports errors a moment *after* a change (LSP calls the message `publishDiagnostics`), so having heard nothing right after an edit only means "not checked yet". An empty list that *arrives* for the new version of the file does mean "no problems". Claude Code can report such errors after each edit once you install a language plugin.
+
 ### 6 · 💻 Concrete Example
 
 ```python
@@ -423,7 +427,13 @@ Use exact replacement for existing files. Write the whole file only when it is n
 
 ### 11 · 🔍 How to observe it & 📚 Primary references
 
-Count edits tried, edits refused for each reason, and tasks that pass only after a test file was changed. The last number should be close to zero, and each case deserves a look.
+Three numbers describe the health of the editing tool:
+
+- **Reject rate, by reason.** The share of edits refused, split into *not found*, *found several times*, *file changed since reading* and *invalid syntax*.
+- **Recovery rate.** Of the refused edits, the share followed by a successful edit to the same file within, say, the next two attempts.
+- **Tasks that pass only after a test file was changed.** This should be close to zero, and each case deserves a look.
+
+Say 24 of 200 edits are refused: a reject rate of 12%. Of those, 21 are repaired quickly: a recovery rate of 87.5%. (It is an estimate: a later success in the same file may be a different edit. Linking each retry to the refusal it answers is more exact.) Read the two together. Refusals that are repaired at once mean the guard is working and cost little. A low recovery rate means the error messages do not help, or the model is stuck. The reason tells you what to fix: many *not found* cases point to line endings, tabs or old views of the file; many *found several times* mean the message should list the matching lines. A reject rate of zero is not a goal; it may mean the tool is guessing.
 
 - Yang et al., [*SWE-agent: Agent-Computer Interfaces Enable Automated Software Engineering*](https://arxiv.org/abs/2405.15793).
 - OpenAI, [*Why we no longer evaluate SWE-bench Verified*](https://openai.com/index/why-we-no-longer-evaluate-swe-bench-verified/).
@@ -451,7 +461,7 @@ And if two agents share one folder, one switches the branch while the other is i
 
 ### 4 · Why it was designed this way (forcing constraint & invariant)
 
-Instructions use context, so load only those that apply to the files being touched: general ones from the top of the project, specific ones from the folders on the way down. When two disagree, the closer one wins.
+Instructions use context, so aim to load only those that matter for the work: general ones from the top of the project, specific ones from the folders on the way down. The files are normally joined into one text, with the closest one last. "The closer one wins" is therefore something the model is *expected* to do, and not something a program enforces. Avoid contradictions instead of relying on the order.
 
 A Git working folder has one current branch and one **index** (the staging area for the next commit). It is designed for one writer. So: **one agent, one working folder, one branch.** Cloning the whole project for each agent would work, but would copy its entire history every time.
 
@@ -467,9 +477,23 @@ flowchart TD
 
 **Rule files** (as of December 2026):
 
-- **`AGENTS.md`** is an open convention read by many tools. The nearest file above the edited one takes precedence.
-- **`CLAUDE.md`** is Claude Code's own format, with optional rules per path in `.claude/rules/`. Claude Code can now also read `AGENTS.md` in its place.
-- **GitHub Copilot** reads `.github/copilot-instructions.md`, and files in `.github/instructions/` that name the paths they apply to with `applyTo`.
+- **`AGENTS.md`** is an open convention read by many tools. The convention says that the file nearest to the code takes precedence.
+- **`CLAUDE.md`** is Claude Code's own format, with optional rules per path in `.claude/rules/`.
+- **GitHub Copilot** reads `.github/copilot-instructions.md`, and files named `*.instructions.md` in `.github/instructions/` that give the paths they apply to with `applyTo`. Many of its versions read `AGENTS.md` too; support differs between the editor, the command line and the website.
+
+The tools do *not* load these files in the same way, and that decides whether your rules are seen:
+
+| | Files read at the start | Files read later |
+|---|---|---|
+| Codex CLI (`AGENTS.override.md`, if present, replaces `AGENTS.md` in the same folder) | Your personal file, then one per folder from the project root down to the folder you started in; about 32 KB in total by default | None |
+| Claude Code | Your organisation's and personal files, then those from the folders above down to the folder you started in | A subfolder's file, once the agent opens something there |
+| GitHub Copilot | Repository-wide instructions | Path-specific ones when a matching file is involved |
+
+Take a repository with rules at the root and in `services/billing`, and start the tool at the root. Claude Code picks up the billing rules when it opens a billing file. Codex never loads them by itself, because it looked only as far as the folder you started in. Start it in `services/billing`, or have the root file say "before changing billing, read `services/billing/AGENTS.md`".
+
+Two more differences surprise people. Claude Code (from version 2.1.277) reads `AGENTS.md`, but by default only if there is no `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md` in the folder you started in or above it. So adding a private `CLAUDE.local.md` can silently switch the shared rules off. If you want both, change the *Project instructions* setting, or put the line `@AGENTS.md` in `CLAUDE.md`. That imports one file only; subfolders need the same treatment. And when Copilot has several matching files, most of its versions simply combine them, with no fixed order.
+
+To find out what was really loaded, ask the tool. In Claude Code, `/context all` lists the memory files. In any tool, start a new session where you normally work and ask which project instructions it can see.
 
 **Git worktrees.** This command makes a second working folder for the same repository:
 
@@ -489,7 +513,7 @@ def run_parallel_agents_broken(repo_dir: str, tasks: list[str]) -> None:
         spawn_background_shell(cwd=repo_dir, cmd=f"git checkout -b {task_name} && pytest")
 ```
 
-The next program finds the rule files that apply to a given file, and plans a separate folder, branch and network port for each agent. It only prepares the Git commands and does not run them.
+The next program finds the rule files that apply to a given file, in the on-demand way, from the root down to that file's folder. It follows a policy of its own, for a harness you write yourself: it reads every known file name and copies no single product. It also plans a separate folder, branch and network port for each agent. It only prepares the Git commands and does not run them.
 
 ```python
 # 🟢 Finds the rule files for a path, and plans one folder, branch and port per task
@@ -604,7 +628,16 @@ if __name__ == "__main__":
 ### 8 · ⚠️ Caveats & production gotchas
 
 - **A new worktree has only the files Git tracks.** No `node_modules`, no virtual environment, no `.env`, no `local.properties`. Tools with a shared cache, such as `pnpm`, `uv` or Gradle's, make setting up again quick.
-- **Other things are still shared.** Two test runs against the same local database or port disturb each other. Give each agent its own database name and port.
+- **Other things are still shared.** Two test runs against the same local database or port disturb each other: one deletes the rows the other is checking, and both report failures that have nothing to do with their change. Two agents installing the same app on one emulator collide in the same way. Give each worktree its own values. For `worker1`, in an untracked `.env` file:
+
+  ```text
+  PORT=4101
+  DATABASE_URL=postgresql://localhost/test_worker1
+  ```
+
+  `worker2` gets port 4102 and the database `test_worker2`.
+
+  This works only if the code *reads* these settings. A port or database name written into a test defeats it, so look for those first. Create the database when you create the worktree, and drop it when you remove the worktree.
 - **Hooks and Git configuration are shared too.** A change there affects every worktree.
 - **Keep rule files short and exact.** Say `./gradlew :app:testDebugUnitTest --tests "*LoginTest"`, not "write good tests". Leave formatting to a formatter. Under about 150 lines at the root is a good target.
 
@@ -624,7 +657,7 @@ Worktrees suit independent tasks in one repository. Two agents changing the same
 
 To test a rules file, start a new session, ask for a small change, and see whether the agent's first commands are right.
 
-- [`AGENTS.md`](https://agents.md/), [Claude Code: memory](https://code.claude.com/docs/en/memory) and [Claude Code: best practices](https://code.claude.com/docs/en/best-practices).
+- [`AGENTS.md`](https://agents.md/), [Codex: `AGENTS.md`](https://developers.openai.com/codex/guides/agents-md), [GitHub Copilot: custom instructions](https://docs.github.com/en/copilot/concepts/prompting/response-customization), [Claude Code: memory](https://code.claude.com/docs/en/memory) and [Claude Code: best practices](https://code.claude.com/docs/en/best-practices).
 - [`git worktree` documentation](https://git-scm.com/docs/git-worktree).
 
 Separate folders keep agents out of each other's way. Nothing so far keeps an agent out of *yours*.
@@ -953,7 +986,8 @@ The last two are the kind of detail that decides whether such a proxy works. `%2
 ### 8 · ⚠️ Caveats & production gotchas
 
 - **Never give a container the Docker socket** (`/var/run/docker.sock`). Whoever controls it can start a container with full access to the host. Build images with a rootless builder such as BuildKit inside a virtual machine.
-- **Name lookups can carry data out.** A program can look up `c2VjcmV0.attacker.example` and so send the secret in the name. Block direct lookups, and let the proxy resolve only approved names.
+- **Name lookups can carry data out, past an HTTP proxy.** Before a program connects to a site, it asks the **domain name system (DNS)**, the internet's address book, for the site's numeric address. That question travels by DNS, usually on port 53, and not by HTTP, so a proxy that handles only web traffic never sees it. Suppose an attacker owns a domain, here the made-up `attacker.example`. A program looks up `c2VjcmV0.attacker.example`. Nobody has asked for that name before, so no stored answer exists and the question is passed on to the attacker's own DNS server. `c2VjcmV0` is the word "secret" in Base64. The sandbox never connected to the attacker at all.
+- **Setting `HTTPS_PROXY` is not a wall.** It is a polite request that well-behaved programs follow. Hostile code opens its own connection. Remove every other route in the sandbox's network settings, including port 53, so that the proxy is the *only* thing it can reach. The proxy then resolves names itself, and only approved ones. Test it from the inside: a direct lookup and a direct connection must both fail.
 - **Protect files that run later, outside.** An agent with write access to your project could change `.git/hooks`, `.git/config`, `.vscode/tasks.json` or a Gradle script. *You* then run it by committing, opening the editor or building. Codex CLI keeps `.git` read-only for this reason. Review build file changes before running them yourself.
 - **An allowed site can still be a way out.** If the agent may push to a repository, it can push secrets it has read. Limit what it can read as well.
 - **Limit time, memory and processes.** An endless loop is also a kind of failure. On Linux, *cgroups* limit memory, processor share and the number of processes. They do not limit elapsed time, so something outside must stop the sandbox at a deadline.
@@ -986,7 +1020,7 @@ bwrap --clearenv --setenv PATH "$PATH" --setenv HOME "$HOME" \
     && ! touch .git/config 2>/dev/null && ! getent hosts example.com >/dev/null && echo PASSED'
 ```
 
-It should print `PASSED`. (This command was written from the manual but not run for this guide, which was prepared on Windows.) Treat it as a smoke test: it shows that four holes are closed, not that there are no others. The rest of your files outside the home folder are still readable.
+It should print `PASSED`. (This command was written from the manual but not run for this guide, which was prepared on Windows.) Treat it as a smoke test: it shows that four holes are closed, not that there are no others. To see everything a program asks of the kernel, run it under `strace -f` in a test machine. The rest of your files outside the home folder are still readable.
 
 - Agache et al., [*Firecracker: Lightweight Virtualization for Serverless Applications*](https://www.usenix.org/conference/nsdi20/presentation/agache), and the [Firecracker specification](https://github.com/firecracker-microvm/firecracker/blob/main/SPECIFICATION.md).
 - [gVisor architecture guide](https://gvisor.dev/docs/architecture_guide/).
@@ -1069,7 +1103,7 @@ It should print `PASSED`. (This command was written from the manual but not run 
 
    <details><summary>Answer</summary>
 
-   A short root file: how the repository is laid out, commit rules, what never to touch. One file per service with exact build, type-check and single-test commands, and the traps that are not obvious. Load them only when that folder is touched. Move anything a tool can enforce into the tool. Test the files with new sessions, and delete rules that change nothing.
+   A short root file: how the repository is laid out, commit rules, what never to touch. One file per service with exact build, type-check and single-test commands, and the traps that are not obvious. Check how your tools find them: Claude Code loads a folder's file when it opens something there, while Codex reads only down to the folder it was started in, so the root file should point to the others. Move anything a tool can enforce into the tool. Test the files with new sessions, and delete rules that change nothing.
 
    </details>
 
@@ -1103,7 +1137,8 @@ It should print `PASSED`. (This command was written from the manual but not run 
 - [ ] **Hard rule:** Never expose the Docker socket.
 - [ ] **Hard rule:** Give each parallel agent its own worktree, ports and test database.
 - [ ] **Judgement call:** Check syntax after each edit, the nearest test while working, and everything once at the end.
-- [ ] **Judgement call:** Keep the root rule file under about 150 lines, with exact commands.
+- [ ] **Judgement call:** Keep the root rule file under about 150 lines, with exact commands, and check that each tool really loads the files in subfolders.
+- [ ] **Judgement call:** Track the reject and recovery rates of edits.
 - [ ] **Judgement call:** Use shared dependency caches so that new worktrees are ready quickly.
 - [ ] **Judgement call:** Have fresh eyes review the changes for weakened tests.
 
