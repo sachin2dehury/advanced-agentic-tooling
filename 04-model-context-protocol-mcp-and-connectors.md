@@ -358,7 +358,7 @@ flowchart LR
 
 **What a server offers**
 
-- **Tools** (`tools/list`, `tools/call`). Each has a name, a description and an `inputSchema`, and may declare an `outputSchema` for structured results. Optional **annotations** hint at behaviour: `readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint` (it reaches outside systems). They are claims by the server, not proof.
+- **Tools** (`tools/list`, `tools/call`). Each has a name, a description and an `inputSchema`, and may declare an `outputSchema` for structured results. Optional **annotations** hint at behaviour: `readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint` (it reaches outside systems). They are claims by the server, not proof. A missing hint means the cautious reading: the tool may change things, may be destructive, is not safe to repeat, and reaches outside.
 - **Resources** (`resources/list`, `resources/read`). Read-only data with an address, such as `postgres://billing/invoices/schema`. A template such as `jira://issue/{issueKey}` covers a whole family. The application decides when to attach one, often because the user picked it.
 - **Prompts** (`prompts/list`, `prompts/get`). Ready-made starting points chosen by the user, often shown as slash commands such as `/incident-review`.
 
@@ -368,9 +368,9 @@ flowchart LR
 - **Sampling** (deprecated): asking the host's model for a completion. New servers should call a model provider directly.
 - **Roots** (deprecated): asking which folders the user is working in. New servers should take folders as tool arguments or configuration.
 
-*Deprecated* here has a definite meaning: the feature still works, new code should not use it, and it can be removed no earlier than July 2027. You will meet both in existing servers.
+*Deprecated* here has a definite meaning: the feature still works, new code should not use it, and it can be removed no earlier than July 2027. You will meet both in existing servers. The protocol's own logging messages are deprecated in the same way; use standard error or OpenTelemetry.
 
-**Extensions** are optional additions that both sides must support: **Tasks** for work that takes minutes or hours (start it, get a handle, ask later), **MCP Apps** for interactive interface elements inside a chat, and **Skills over MCP**.
+**Extensions** are optional additions that both sides must support. Examples are **Tasks** for work that takes minutes or hours (start it, get a handle, ask later), **MCP Apps** for interactive interface elements inside a chat, and **Skills over MCP**.
 
 ### 6 · 💻 Concrete Example
 
@@ -516,6 +516,8 @@ The official Inspector lets you use a server by hand, without a model:
 npx @modelcontextprotocol/inspector python invoice_server.py
 ```
 
+It opens a page in your browser. One setting matters here: in December 2026 the Inspector still speaks the older protocol unless told otherwise, and our server refuses that with `Missing _meta fields`. Open **Server Settings** and set the protocol era to **modern** before you connect. On the command line, the same setting is `--protocol-era modern`.
+
 - [MCP specification 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28), its [changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog) and [deprecated features](https://modelcontextprotocol.io/specification/2026-07-28/deprecated).
 - [Architecture guide](https://modelcontextprotocol.io/docs/2026-07-28/learn/architecture).
 
@@ -604,7 +606,7 @@ Stdio servers do not use this. They run as the local user and take credentials f
 **Talking to older servers.** Revisions up to `2025-11-25` began with a handshake: the client sent `initialize`, the server replied, and the client sent `notifications/initialized`. Over HTTP the server could then issue an `Mcp-Session-Id`, and streams could be resumed with `Last-Event-ID`. How a client that supports both finds out depends on the transport:
 
 - *On stdio* it sends `server/discover` first. A proper answer, or a modern error such as `-32022`, means a modern server. Any other error, or no reply in reasonable time, means an older one, and the client falls back to `initialize`.
-- *Over HTTP* it simply tries a modern request. If it gets a `400`, it reads the body: a recognised modern error means retry with another version, and anything else means fall back. A `401` is a request to sign in, not a sign of age.
+- *Over HTTP* it simply tries a modern request. If it gets a `400` (or, from some older servers, a `404` or `405`), it reads the body: a recognised modern error means retry with another version, and anything else means fall back. A `401` is a request to sign in, not a sign of age.
 
  An old client cannot talk to a server that supports only the new version. SDKs handle most of this for you.
 
@@ -915,10 +917,10 @@ With fewer than about ten clear tools, load them all; searching would only add a
 Measure your descriptions before shipping (macOS or Linux):
 
 ```bash
-npx @modelcontextprotocol/inspector --cli python invoice_server.py --method tools/list | wc -c
+npx @modelcontextprotocol/inspector --cli python invoice_server.py --method tools/list --protocol-era modern | wc -c
 ```
 
-Divide the number of characters by four for a rough token count. In production, record which tools are offered, which are called and which calls fail. A tool that is never called is a cost. A tool that often fails usually has a poor description or a poor error message.
+Divide the number of characters by four for a rough token count. It comes out a little high, because the output is indented. (Leave out `--protocol-era modern` for a server that speaks only the older protocol.) In production, record which tools are offered, which are called and which calls fail. A tool that is never called is a cost. A tool that often fails usually has a poor description or a poor error message.
 
 - Anthropic, [*Writing effective tools for agents*](https://www.anthropic.com/engineering/writing-tools-for-agents) and [*Advanced tool use*](https://www.anthropic.com/engineering/advanced-tool-use).
 - Cloudflare, [*Code Mode*](https://blog.cloudflare.com/code-mode/).

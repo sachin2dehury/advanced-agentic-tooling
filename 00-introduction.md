@@ -393,7 +393,7 @@ You rarely have to take a claim about agents on trust, because the evidence pass
 | Question | Where to look |
 |---|---|
 | Did my edit stop the provider reusing earlier work? | The `usage` part of each API response: `cache_read_input_tokens` and `cache_creation_input_tokens` (Anthropic), `cached_tokens` (OpenAI) |
-| What is my MCP server really saying? | `npx @modelcontextprotocol/inspector` opens a tool that shows the messages |
+| What is my MCP server really saying? | `npx @modelcontextprotocol/inspector` opens a tool that shows the messages. For a server on the 2026-07-28 revision, set its protocol era to *modern* first ([04](04-model-context-protocol-mcp-and-connectors.md)) |
 | Why did one ticket cost $1.40 and take 45 seconds? | A trace of the run, one line per model or tool call, with tokens and time |
 | Does the database, and not my program, remove rows this user may not see? | `EXPLAIN (ANALYZE, BUFFERS)`: the filter should appear in the plan. Check separately that enough permitted rows remain ([05](05-rag-agentic-search-and-enterprise-knowledge.md)) |
 | Can untrusted code see my secrets or reach the internet? | Put a fake secret in your own test sandbox and try to read it and send it out |
